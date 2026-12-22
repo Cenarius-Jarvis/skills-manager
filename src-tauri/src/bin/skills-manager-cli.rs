@@ -3,12 +3,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
-use app_lib::commands::{presets as preset_cmd, skills as cmd, tools as tool_cmd};
+use app_lib::commands::{
+    git_backup as git_cmd, new_repo_skills, presets as preset_cmd, projects as project_cmd, skills as cmd,
+    tools as tool_cmd,
+};
 use app_lib::core::{
-    app_state, audit_log::AuditDraft, central_repo, device_executor, device_inventory, device_signed_executor, devices, error::AppError,
-    git_backup, git_fetcher, installer, library_layers, merge, repo_lock::RepoLock, repository_sources,
-    scenario_service, skill_metadata, skill_store::SkillStore, skillssh_api, sync_engine,
-    sync_metadata, tool_adapters, tool_service, well_known,
+    app_state, audit_log::AuditDraft, central_repo, device_executor, device_inventory,
+    device_signed_executor, devices, error::AppError, git_backup, git_fetcher, installer,
+    library_layers, merge, path_guard, repo_lock::RepoLock, repository_sources, scenario_service,
+    skill_metadata, skill_store::SkillStore, skillssh_api, sync_engine, sync_metadata,
+    tool_adapters, tool_service, well_known,
 };
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
@@ -35,6 +39,7 @@ enum Commands {
     Presets(PresetArgs),
     Git(GitArgs),
     Devices(DevicesArgs),
+    Projects(ProjectsArgs),
 }
 
 #[derive(Args, Debug)]
@@ -59,10 +64,13 @@ struct ToolsArgs {
 #[derive(Subcommand, Debug)]
 enum ToolsCommand {
     List,
+    /// Make agents available again. Deploys nothing.
     Enable {
         #[arg(required = true)]
         agents: Vec<String>,
     },
+    /// Make agents unavailable for new deployments. Removes nothing: what is
+    /// deployed stays, and `skills undeploy` / `presets undeploy` still work.
     Disable {
         #[arg(required = true)]
         agents: Vec<String>,
@@ -130,10 +138,12 @@ enum SkillsCommand {
         skillssh: bool,
         #[arg(long)]
         name: Option<String>,
-        /// Add to current active preset and sync agents
+        /// Legacy: add to the legacy active preset (an error when there is
+        /// none) and deploy to every enabled agent. Prefer `skills deploy`.
         #[arg(long, conflicts_with = "sync_preset")]
         sync: bool,
-        /// Add to given preset (by id or name) and sync agents
+        /// Add to the given preset (by id or name), active or not, and deploy
+        /// to every enabled agent
         #[arg(long, alias = "sync-scenario", value_name = "REF")]
         sync_preset: Option<String>,
     },
@@ -184,12 +194,21 @@ enum SkillsCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Remove managed deployments from one or more agents.
+    /// Remove managed deployments from one or more agents. Refuses copies
+    /// that hold content not in the library unless --force.
     Undeploy {
         #[arg(required = true)]
         references: Vec<String>,
         #[arg(long = "agent", alias = "from", value_name = "AGENT", required = true)]
         agents: Vec<String>,
+        /// Also delete copies that hold content not in the library: edited,
+        /// or holding files or links the library copy lacks.
+        #[arg(long)]
+        force: bool,
+        /// Also when other agents read the same folder: the skill is taken
+        /// from all of them.
+        #[arg(long)]
+        shared: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -197,8 +216,11 @@ enum SkillsCommand {
     Status {
         reference: String,
     },
+    /// Deploy a preset's skills to its agents, adding to what is deployed: no
+    /// other preset's skills are removed and the active preset is not
+    /// changed. Prefer `presets deploy`.
     Sync {
-        /// Preset id or name (default = current active preset)
+        /// Preset id or name (default = the legacy active preset)
         #[arg(long, alias = "scenario")]
         preset: Option<String>,
         /// Tool key (default = all enabled tools)
@@ -250,6 +272,16 @@ enum SkillsCommand {
         dry_run: bool,
     },
     Tag(TagArgs),
+    /// Read or set your own note on a skill. Notes stay on this device: they
+    /// are not written into SKILL.md or the Git backup.
+    Note {
+        reference: String,
+        /// New note text. Omit to read the current note; pass "" to clear it.
+        note: Option<String>,
+        /// Report what the note would become without saving it.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -327,11 +359,14 @@ enum PresetCommand {
     Preview {
         reference: String,
     },
-    /// Legacy exclusive switch: replaces the current active preset.
+    /// Legacy exclusive switch: removes the active preset's skills that this
+    /// one lacks, deploys this one and makes it active. Prefer deploy/undeploy.
     Apply {
         reference: String,
     },
-    /// Legacy exclusive close operation. Prefer undeploy for additive presets.
+    /// Legacy: remove this preset's skills. For the active preset, leaves no
+    /// preset active; for another, keeps what the active preset deploys.
+    /// Prefer undeploy.
     Deactivate {
         reference: String,
     },
@@ -345,11 +380,20 @@ enum PresetCommand {
         dry_run: bool,
     },
     /// Remove this preset's deployed pairs without changing its membership.
+    /// Refuses copies that hold content not in the library unless --force.
     #[command(alias = "disable", alias = "stop", alias = "close", alias = "off")]
     Undeploy {
         reference: String,
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
+        /// Also delete copies that hold content not in the library: edited,
+        /// or holding files or links the library copy lacks.
+        #[arg(long)]
+        force: bool,
+        /// Also when other agents read the same folder: the skill is taken
+        /// from all of them.
+        #[arg(long)]
+        shared: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -371,6 +415,90 @@ enum PresetCommand {
 }
 
 #[derive(Args, Debug)]
+struct ProjectsArgs {
+    #[command(subcommand)]
+    command: ProjectsCommand,
+}
+
+/// `<project>` is a project id, its path (any spelling of it, `.` included)
+/// or its exact name.
+#[derive(Subcommand, Debug)]
+enum ProjectsCommand {
+    /// List registered project workspaces.
+    List,
+    /// Show a project's agent directories and the skills found in them.
+    Show {
+        project: String,
+        /// Only list skills in this agent's project directory.
+        #[arg(long = "agent", value_name = "AGENT")]
+        agent: Option<String>,
+    },
+    /// Register a project directory. Creates .claude/skills and
+    /// .claude/skills-disabled inside it, as the app does.
+    Add {
+        path: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Unregister a project. Its files are not touched.
+    Remove {
+        project: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Deploy library skills (or a preset's current skills) into a project.
+    /// Refuses the whole batch if any target holds something else.
+    #[command(group(clap::ArgGroup::new("what").required(true).args(["skills", "preset"])))]
+    Deploy {
+        project: String,
+        skills: Vec<String>,
+        /// Deploy every skill the preset holds now. No lasting link is made.
+        #[arg(long, conflicts_with = "skills")]
+        preset: Option<String>,
+        #[arg(long = "agent", alias = "to", value_name = "AGENT", required = true)]
+        agents: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove a library skill's copies from a project. Without --agent, from
+    /// every agent directory of the project. Refuses copies that may hold
+    /// content not in the library unless --force.
+    #[command(group(clap::ArgGroup::new("what").required(true).args(["skills", "preset"])))]
+    Undeploy {
+        project: String,
+        skills: Vec<String>,
+        #[arg(long, conflicts_with = "skills")]
+        preset: Option<String>,
+        #[arg(long = "agent", alias = "from", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Also remove copies that are not in sync with the library.
+        #[arg(long)]
+        force: bool,
+        /// Also when other agents read the same folder: the skill is taken
+        /// from all of them.
+        #[arg(long)]
+        shared: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Copy a skill from a project into the library. Refuses to overwrite a
+    /// differing library copy unless --force.
+    Import {
+        project: String,
+        /// Path under the agent's project skills directory, as `projects show`
+        /// reports it in `relative_path`.
+        relative_path: String,
+        #[arg(long = "agent", value_name = "AGENT", required = true)]
+        agent: String,
+        /// Overwrite the library copy when its content differs.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args, Debug)]
 struct GitArgs {
     #[command(subcommand)]
     command: GitCommand,
@@ -380,6 +508,8 @@ struct GitArgs {
 enum GitCommand {
     Status,
     Init,
+    /// Restore the library from a backup. Deploys nothing to agents: run
+    /// `presets deploy` or `skills deploy` afterwards.
     Clone {
         url: String,
     },
@@ -396,6 +526,7 @@ enum GitCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Restore a snapshot of the library. Deploys nothing to agents.
     Restore {
         tag: String,
     },
@@ -467,8 +598,10 @@ struct SkillDeploymentReport {
     pair_count: usize,
     changed_pairs: usize,
     skills: Vec<String>,
-    /// Paths left in place because they no longer match the deployment we
-    /// recorded — someone else's content now lives there (#363).
+    /// Paths left in place: they no longer match the deployment we recorded —
+    /// someone else's content now lives there (#363), or the copy was edited —
+    /// or a deploy moved the skill to the agent's new directory and the old
+    /// copy or link stays (#718).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     preserved: Vec<String>,
 }
@@ -483,6 +616,8 @@ struct DeploymentVerification {
 struct SkillDetail {
     #[serde(flatten)]
     summary: SkillSummary,
+    /// The user's own note ("" when none); see `skills note`.
+    note: String,
     skill_file: String,
     files: Vec<String>,
     markdown: String,
@@ -546,17 +681,25 @@ struct InstallReport {
     name: String,
     central_path: String,
     source_type: String,
+    /// True only when the skill landed on every enabled agent.
     synced: bool,
     preset_id: Option<String>,
+    /// With `--sync`: enabled agents the skill could not be deployed to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_deployed_to: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct UpdateReport {
+    update_status: String,
     skill_id: String,
     name: String,
     source_type: String,
     refreshed: bool,
     error: Option<String>,
+    /// `--all` passes over a source that has nothing to refresh from (a
+    /// website snapshot) instead of failing on it, as `skills check` does.
+    skipped: bool,
     /// Present when the update was held back because it would have removed
     /// these paths (#256). Nothing changed, and the CLI offers no way to
     /// accept: approving means seeing the list, which needs a person, so it
@@ -564,6 +707,10 @@ struct UpdateReport {
     /// "already up to date".
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     held_back_removals: Vec<String>,
+    /// Present when the library was updated but these agent copies were not:
+    /// they were edited, and an update never overwrites that.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    kept_copies: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -574,6 +721,9 @@ struct CheckReport {
     update_status: String,
     last_check_error: Option<String>,
     skipped: bool,
+    /// Skill directories the repository has added since, not in the library.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    new_in_repo: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -582,6 +732,9 @@ struct RemoveReport {
     deleted: usize,
     failed: Vec<String>,
     dry_run: bool,
+    /// Agent copies left in place because they were edited.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kept_copies: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -638,6 +791,17 @@ struct AdoptReport {
     adopted: Vec<InstallReport>,
     candidates: Vec<AdoptCandidate>,
     skipped: Vec<AdoptCandidate>,
+}
+
+#[derive(Debug, Serialize)]
+struct NoteReport {
+    skill_id: String,
+    name: String,
+    /// The note after this command ("" when none); with --dry-run, the note it
+    /// would save.
+    note: String,
+    changed: bool,
+    dry_run: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -717,6 +881,8 @@ fn main() {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
+    reject_skills_root_for_projects(&cli)?;
+
     // Inventory is deliberately handled before initializing the database or
     // reindexing skills. It cannot publish or execute remote instructions.
     if let Commands::Devices(DevicesArgs { command: DevicesCommand::Inventory { agent_dir, allowed_roots } }) = &cli.command {
@@ -837,6 +1003,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Skills(args) => run_skills(args, &store, cli.json),
         Commands::Presets(args) => run_presets(args, &store, cli.json),
         Commands::Git(args) => run_git(args, &store, cli.skills_root.is_some(), cli.json),
+        Commands::Projects(args) => run_projects(args, &store, cli.json),
         Commands::Devices(args) => run_devices(args, &store, cli.json),
     }
 }
@@ -1146,6 +1313,7 @@ fn run_tools(args: ToolsArgs, store: &SkillStore, json: bool) -> anyhow::Result<
                 name.as_deref().unwrap_or(&key),
                 &path,
                 project_path.as_deref(),
+                None,
             )
             .map_err(map_app_err)?;
             store.log_audit(AuditDraft::new("add_custom_agent").tool(key.clone()).ok());
@@ -1340,6 +1508,7 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
         SkillsCommand::Update { reference, all } => {
             let reports = run_update(store, reference.as_deref(), all)?;
             print_json(&reports, json);
+            update_outcome(&reports)?;
         }
         SkillsCommand::Check {
             reference,
@@ -1370,15 +1539,17 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             agents,
             dry_run,
         } => {
-            let report = run_skill_deployment(store, &references, &agents, true, dry_run)?;
+            let report = run_skill_deployment(store, &references, &agents, true, dry_run, false)?;
             print_json(&report, json);
         }
         SkillsCommand::Undeploy {
             references,
             agents,
+            force,
+            shared,
             dry_run,
         } => {
-            let report = run_skill_deployment(store, &references, &agents, false, dry_run)?;
+            let report = undeploy_skills(store, &references, &agents, dry_run, force, shared)?;
             print_json(&report, json);
         }
         SkillsCommand::Status { reference } => {
@@ -1434,13 +1605,19 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             print_json(&report, json);
         }
         SkillsCommand::Tag(args) => run_tag(args, store, json)?,
+        SkillsCommand::Note {
+            reference,
+            note,
+            dry_run,
+        } => print_json(&run_note(store, &reference, note.as_deref(), dry_run)?, json),
     }
     Ok(())
 }
 
 fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
     let tags_map = store.get_tags_map()?;
-    let targets = store.get_all_targets()?;
+    let targets = scenario_service::deployed_records(store, store.get_all_targets()?)
+        .map_err(map_app_err)?;
     let scenarios = store.get_all_scenarios()?;
     let scenario_lookup: std::collections::HashMap<String, String> =
         scenarios.into_iter().map(|s| (s.id, s.name)).collect();
@@ -1454,7 +1631,7 @@ fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
             .collect();
         let mut deployed_to: Vec<String> = targets
             .iter()
-            .filter(|target| target.skill_id == skill.id && target.status == "ok")
+            .filter(|target| target.skill_id == skill.id)
             .map(|target| target.tool.clone())
             .collect();
         deployed_to.sort();
@@ -1550,6 +1727,28 @@ fn list_skills_filtered(
         .collect())
 }
 
+fn run_note(
+    store: &SkillStore,
+    reference: &str,
+    new_note: Option<&str>,
+    dry_run: bool,
+) -> anyhow::Result<NoteReport> {
+    let skill = resolve_skill(store, reference)?;
+    let current = store.get_note_for_skill(&skill.id)?.unwrap_or_default();
+    let note = new_note.map_or_else(|| current.clone(), SkillStore::normalize_note);
+    let changed = note != current;
+    if changed && !dry_run {
+        store.set_note_for_skill(&skill.id, &note)?;
+    }
+    Ok(NoteReport {
+        skill_id: skill.id,
+        name: skill.name,
+        note,
+        changed,
+        dry_run,
+    })
+}
+
 fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail> {
     let skill = resolve_skill(store, reference)?;
 
@@ -1567,6 +1766,7 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
 
     Ok(SkillDetail {
         summary,
+        note: store.get_note_for_skill(&skill.id)?.unwrap_or_default(),
         skill_file: skill_file.to_string_lossy().to_string(),
         files: collect_files(&skill_dir)?,
         markdown,
@@ -1579,7 +1779,9 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
         .into_iter()
         .find(|item| item.id == skill.id)
         .ok_or_else(|| anyhow!("skill summary missing"))?;
-    let targets = store.get_targets_for_skill(&skill.id)?;
+    let targets =
+        scenario_service::deployed_records(store, store.get_targets_for_skill(&skill.id)?)
+            .map_err(map_app_err)?;
     let mut agents: Vec<SkillAgentStatus> = tool_service::list_tool_info(store)
         .into_iter()
         .map(|agent| {
@@ -1589,7 +1791,7 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
                 display_name: agent.display_name,
                 installed: agent.installed,
                 globally_enabled: agent.enabled,
-                deployed: target.is_some_and(|target| target.status == "ok"),
+                deployed: target.is_some(),
                 target_path: target.map(|target| target.target_path.clone()),
             }
         })
@@ -1605,7 +1807,7 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
             display_name: target.tool.clone(),
             installed: false,
             globally_enabled: false,
-            deployed: target.status == "ok",
+            deployed: true,
             target_path: Some(target.target_path.clone()),
         });
     }
@@ -1635,12 +1837,126 @@ fn resolve_skill_references(
     Ok(skills)
 }
 
+fn adapter_skills_roots(store: &SkillStore) -> std::collections::HashMap<String, PathBuf> {
+    tool_adapters::all_tool_adapters(store)
+        .into_iter()
+        .map(|adapter| {
+            let root = adapter.skills_dir();
+            (adapter.key, root)
+        })
+        .collect()
+}
+
+/// The recorded pairs this run leaves alone (deploy) or takes away (undeploy).
+/// A deploy leaves alone what is really there (`deployed_records`) in the mode
+/// the `sync_mode` setting asks for (#654): a folder deleted by hand, or left
+/// where the agent no longer reads it (#718), is written again and counted.
+fn existing_pairs(
+    store: &SkillStore,
+    records: &[app_lib::core::skill_store::SkillTargetRecord],
+    deploy: bool,
+) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
+    let configured_mode = store.get_setting("sync_mode")?;
+    let mut records = records.to_vec();
+    if deploy {
+        records = scenario_service::deployed_records(store, records).map_err(map_app_err)?;
+        records.retain(|target| {
+            scenario_service::recorded_mode_satisfies(
+                &target.mode,
+                sync_engine::sync_mode_for_tool(&target.tool, configured_mode.as_deref()),
+            )
+        });
+    }
+    Ok(records
+        .into_iter()
+        .map(|target| (target.skill_id, target.tool))
+        .collect())
+}
+
+fn undeploy_skills(
+    store: &SkillStore,
+    references: &[String],
+    agents: &[String],
+    dry_run: bool,
+    force: bool,
+    shared: bool,
+) -> anyhow::Result<SkillDeploymentReport> {
+    let skill_ids: Vec<String> = resolve_skill_references(store, references)?
+        .into_iter()
+        .map(|skill| skill.id)
+        .collect();
+    let agents = agents_losing_skills(store, &skill_ids, agents, shared)?;
+    run_skill_deployment(store, references, &agents, false, dry_run, force)
+}
+
+fn undeploy_preset(
+    store: &SkillStore,
+    reference: &str,
+    agents: &[String],
+    dry_run: bool,
+    force: bool,
+    shared: bool,
+) -> anyhow::Result<PresetDeploymentReport> {
+    let skill_ids = store.get_skill_ids_for_scenario(&resolve_scenario(store, reference)?.id)?;
+    // Without agents the preset is removed everywhere: nobody is left out.
+    let agents = if agents.is_empty() {
+        Vec::new()
+    } else {
+        agents_losing_skills(store, &skill_ids, agents, shared)?
+    };
+    run_preset_deployment(store, reference, &agents, false, dry_run, force)
+}
+
+/// The agents an undeploy names, plus those recorded in a folder it shares
+/// with them. Dropping the named agent's record alone would call it undeployed
+/// while it still loads the skill, so without `shared` this is refused.
+fn agents_losing_skills(
+    store: &SkillStore,
+    skill_ids: &[String],
+    agents: &[String],
+    shared: bool,
+) -> anyhow::Result<Vec<String>> {
+    let folders =
+        scenario_service::shared_folders(store, skill_ids, agents).map_err(map_app_err)?;
+    if !shared && !folders.is_empty() {
+        return Err(map_app_err(scenario_service::shared_folder_refusal(
+            folders
+                .into_iter()
+                .map(|folder| (folder.path, folder.others))
+                .collect(),
+        )));
+    }
+    let recorded: Vec<_> = folders.into_iter().flat_map(|folder| folder.recorded).collect();
+    // The removal takes every skill from every agent listed. An agent added
+    // here must not lose what it has elsewhere.
+    if let Some(elsewhere) = store.get_all_targets()?.iter().find(|row| {
+        skill_ids.contains(&row.skill_id)
+            && !agents.contains(&row.tool)
+            && recorded.iter().any(|other| other.tool == row.tool)
+            && !recorded.iter().any(|other| other.id == row.id)
+    }) {
+        bail!(
+            "{} also has one of these skills outside the shared folder, at {}. \
+             Nothing was changed. Undeploy the skills one at a time",
+            elsewhere.tool,
+            elsewhere.target_path
+        );
+    }
+    let added = recorded.into_iter().map(|row| row.tool);
+    Ok(dedup_keys(
+        &agents.iter().cloned().chain(added).collect::<Vec<_>>(),
+    ))
+}
+
+/// `force` only matters for an undeploy: it deletes copies that hold content
+/// the library lacks instead of refusing them.
 fn run_skill_deployment(
     store: &SkillStore,
     references: &[String],
     requested_agents: &[String],
     deploy: bool,
     dry_run: bool,
+    force: bool,
 ) -> anyhow::Result<SkillDeploymentReport> {
     let skills = resolve_skill_references(store, references)?;
     if requested_agents.is_empty() {
@@ -1657,11 +1973,7 @@ fn run_skill_deployment(
         select_agent_keys_for_removal(store, requested_agents, &skill_ids, &existing_targets)?
     };
     let pair_count = skills.len() * agent_keys.len();
-    let existing: std::collections::HashSet<(String, String)> = existing_targets
-        .iter()
-        .filter(|target| !deploy || target.status == "ok")
-        .map(|target| (target.skill_id.clone(), target.tool.clone()))
-        .collect();
+    let existing = existing_pairs(store, &existing_targets, deploy)?;
     let changed: std::collections::HashSet<(String, String)> = skills
         .iter()
         .flat_map(|skill| {
@@ -1684,20 +1996,31 @@ fn run_skill_deployment(
     if dry_run && deploy {
         scenario_service::preflight_add_skills_to_tools(store, &skill_ids, &agent_keys)
             .map_err(map_app_err)?;
+    } else if dry_run && !force {
+        scenario_service::refuse_edited_copies(store, &skill_ids, &agent_keys)
+            .map_err(map_app_err)?;
     } else if !dry_run {
-        scenario_service::apply_skills_to_tools(
+        let written = if deploy {
+            scenario_service::add_skills_to_tools(store, &skill_ids, &agent_keys)
+        } else {
+            let mode = if force {
+                scenario_service::BatchApplyMode::ForceRemove
+            } else {
+                scenario_service::BatchApplyMode::Remove
+            };
+            scenario_service::apply_skills_to_tools(store, &skill_ids, &agent_keys, mode)
+                .map(|_| Vec::new())
+        }
+        .map_err(map_app_err)?;
+        let verification = verify_deployment_state(
             store,
             &skill_ids,
             &agent_keys,
-            if deploy {
-                scenario_service::BatchApplyMode::Add
-            } else {
-                scenario_service::BatchApplyMode::Remove
-            },
-        )
-        .map_err(map_app_err)?;
-        let verification =
-            verify_deployment_state(store, &skill_ids, &agent_keys, deploy, &existing_targets)?;
+            deploy,
+            &existing_targets,
+            force,
+            &written,
+        )?;
         for skill in &skills {
             for agent in &agent_keys {
                 if verification
@@ -1744,8 +2067,11 @@ fn verify_deployment_state(
     agent_keys: &[String],
     deployed: bool,
     previous_targets: &[app_lib::core::skill_store::SkillTargetRecord],
+    forced: bool,
+    written: &[scenario_service::WrittenPair],
 ) -> anyhow::Result<DeploymentVerification> {
     let current_targets = store.get_all_targets()?;
+    let adapter_roots = adapter_skills_roots(store);
     let mut failures = Vec::new();
     let mut preserved = Vec::new();
     let mut succeeded = std::collections::HashSet::new();
@@ -1756,14 +2082,66 @@ fn verify_deployment_state(
                 .iter()
                 .find(|target| target.skill_id == *skill_id && target.tool == *agent_key);
             if deployed {
+                // An earlier deployment still on disk must not hide this.
+                if let Some((_, _, Err(error))) = written
+                    .iter()
+                    .find(|(skill, agent, _)| skill == skill_id && agent == agent_key)
+                {
+                    failures.push(format!("{skill_id}@{agent_key}: {error}"));
+                    continue;
+                }
                 match current.filter(|target| target.status == "ok") {
                     Some(target) => {
-                        if let Err(error) = std::fs::symlink_metadata(&target.target_path) {
+                        if adapter_roots.get(agent_key).is_some_and(|root| {
+                            !scenario_service::is_skill_path_within_root(
+                                Path::new(&target.target_path),
+                                root,
+                            )
+                        }) {
+                            failures.push(format!(
+                                "{skill_id}@{agent_key}: target is outside the agent's current skills directory ({})",
+                                target.target_path
+                            ));
+                        } else if let Err(error) = std::fs::symlink_metadata(&target.target_path) {
                             failures.push(format!(
                                 "{skill_id}@{agent_key}: target is missing ({error})"
                             ));
                         } else {
                             succeeded.insert((skill_id.clone(), agent_key.clone()));
+                            // A deploy leaves an edited copy as it is, which
+                            // may be an old version: say so.
+                            let rows: Vec<_> = current_targets
+                                .iter()
+                                .filter(|row| row.target_path == target.target_path)
+                                .collect();
+                            if !preserved.contains(&target.target_path)
+                                && sync_engine::is_edited_copy(
+                                    Path::new(&target.target_path),
+                                    &target.mode,
+                                    scenario_service::library_source(store, skill_id).as_deref(),
+                                    &scenario_service::recorded_hashes(&rows),
+                                )
+                                .unwrap_or(true)
+                            {
+                                preserved.push(target.target_path.clone());
+                            }
+                        }
+                        // A deployment moved to the agent's new directory
+                        // leaves the old one on disk: it may hold edits, and
+                        // nothing proves it is still ours to delete (#718).
+                        for previous in previous_targets.iter().filter(|previous| {
+                            previous.skill_id == *skill_id
+                                && previous.tool == *agent_key
+                                && previous.target_path != target.target_path
+                        }) {
+                            let still_referenced = current_targets
+                                .iter()
+                                .any(|t| t.target_path == previous.target_path);
+                            if !still_referenced
+                                && std::fs::symlink_metadata(&previous.target_path).is_ok()
+                            {
+                                preserved.push(previous.target_path.clone());
+                            }
                         }
                     }
                     None => {
@@ -1796,11 +2174,30 @@ fn verify_deployment_state(
                             // took it over, keeping it was the correct call and
                             // reporting it as a failure would train users to
                             // ignore the warning (#363).
-                            let preserved_deliberately = !sync_engine::matches_recorded_deployment(
-                                Path::new(&previous.target_path),
-                                &previous.mode,
-                            )
-                            .unwrap_or(true);
+                            // A copy the user wrote into counts as taken
+                            // over too: undeploy keeps it on purpose, unless
+                            // it was told to delete it (`--force`).
+                            let path = Path::new(&previous.target_path);
+                            let source = scenario_service::library_source(store, skill_id);
+                            let ours = if forced {
+                                sync_engine::matches_recorded_deployment(path, &previous.mode)
+                                    .and_then(|matches| {
+                                        Ok(matches
+                                            && !sync_engine::is_library_dir(
+                                                path,
+                                                &previous.mode,
+                                                source.as_deref(),
+                                            )?)
+                                    })
+                            } else {
+                                sync_engine::is_removable_deployment(
+                                    path,
+                                    &previous.mode,
+                                    source.as_deref(),
+                                    &scenario_service::recorded_hashes(&[previous]),
+                                )
+                            };
+                            let preserved_deliberately = !ours.unwrap_or(true);
                             if preserved_deliberately {
                                 preserved.push(previous.target_path.clone());
                             } else {
@@ -1976,7 +2373,14 @@ fn is_skillssh_shorthand(s: &str) -> bool {
 fn resolve_sync_target(store: &SkillStore, target: &SyncTarget) -> anyhow::Result<Option<String>> {
     match target {
         SyncTarget::None => Ok(None),
-        SyncTarget::Active => Ok(store.get_active_scenario_id()?),
+        // Before any install: `--sync` with nothing to sync to is an error,
+        // as for `skills sync`, not a quiet library-only install.
+        SyncTarget::Active => match store.get_active_scenario_id()? {
+            Some(id) => Ok(Some(id)),
+            None => {
+                bail!("no active preset; pass --sync-preset <PRESET> or deploy after installing")
+            }
+        },
         SyncTarget::Specific(ref_) => {
             let scenario = resolve_scenario(store, ref_)?;
             Ok(Some(scenario.id))
@@ -1992,15 +2396,24 @@ fn run_install(
     sync: SyncTarget,
 ) -> anyhow::Result<InstallReport> {
     let preset_id = resolve_sync_target(store, &sync)?;
-    let synced = preset_id.is_some();
 
-    let (skill_id, install_name, central_path, source_type) = match kind {
+    let (skill_id, install_name, central_path, source_type, deployed) = match kind {
         InstallKind::Local => install_local_action(store, reference, name, preset_id.as_deref())?,
         InstallKind::Git => install_git_action(store, reference, name, preset_id.as_deref())?,
         InstallKind::Skillssh => install_skillssh_action(store, reference, preset_id.as_deref())?,
         InstallKind::WellKnown => {
             install_well_known_action(store, reference, name, preset_id.as_deref())?
         }
+    };
+
+    // Reported from what the deploy did, not from records an earlier
+    // deployment may have left behind.
+    let (synced, not_deployed_to) = match deployed {
+        Some(outcome) => (
+            !outcome.agents.is_empty() && outcome.failed.is_empty(),
+            outcome.failed,
+        ),
+        None => (false, Vec::new()),
     };
 
     Ok(InstallReport {
@@ -2011,7 +2424,101 @@ fn run_install(
         source_type,
         synced,
         preset_id,
+        not_deployed_to,
     })
+}
+
+/// A source with no skill, or several, where `skills install` takes exactly
+/// one. It has its own envelope codes so an agent can tell "pick one of these"
+/// from a failed command, and the candidates ride along in `details`.
+#[derive(Debug)]
+struct SkillSelectionError {
+    code: &'static str,
+    message: String,
+    candidates: Vec<SkillCandidate>,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillCandidate {
+    /// The skill's folder relative to the repository root (or the given
+    /// folder), with `/` separators; `.` when that root is the skill.
+    path: String,
+    name: String,
+}
+
+impl std::fmt::Display for SkillSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SkillSelectionError {}
+
+/// The one skill folder at `dir`: `dir` itself when it holds a SKILL.md,
+/// otherwise its single nested skill. Installing anything else would copy a
+/// container of skills into the library as one broken skill. `root` bounds the
+/// search and is what reported paths are relative to.
+fn single_skill_dir(root: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    let mut found: Vec<PathBuf> = cmd::collect_git_skill_dirs(dir)
+        .into_iter()
+        // The scan follows directory links; one that leaves the source is not
+        // part of it.
+        .filter(|candidate| path_guard::is_path_safe(root, candidate))
+        .collect();
+    if found.len() == 1 {
+        return Ok(found.remove(0));
+    }
+    if found.is_empty() {
+        return Err(SkillSelectionError {
+            code: "SKILL_NOT_FOUND",
+            message: "no skill found: the source has no folder containing a SKILL.md".to_string(),
+            candidates: Vec::new(),
+        }
+        .into());
+    }
+    let candidates: Vec<SkillCandidate> = found
+        .iter()
+        .map(|path| SkillCandidate {
+            path: git_fetcher::relative_subpath(root, path).unwrap_or_else(|| ".".to_string()),
+            name: skill_metadata::parse_skill_md(path).name.unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            }),
+        })
+        .collect();
+    let listed: Vec<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
+    Err(SkillSelectionError {
+        code: "MULTIPLE_SKILLS_FOUND",
+        message: format!(
+            "the source holds {} skills; install one at a time by pointing at its folder \
+             (on GitHub: https://github.com/<owner>/<repo>/tree/<branch>/<path>): {}",
+            candidates.len(),
+            listed.join(", ")
+        ),
+        candidates,
+    }
+    .into())
+}
+
+/// `--sync`'s deploy, if requested.
+type Deployed = Option<scenario_service::DeployOutcome>;
+/// `(skill_id, name, central_path, source_type, deploy)` of one install.
+type InstallOutput = (String, String, String, String, Deployed);
+
+/// With `--sync`, deploy the skill just installed. Called while the install
+/// still holds the library lock, so no other install can rewrite the library
+/// copy while it is being copied to the agents.
+fn deploy_if_synced(
+    store: &SkillStore,
+    skill_id: &str,
+    preset_id: Option<&str>,
+) -> anyhow::Result<Deployed> {
+    preset_id
+        .map(|_| {
+            scenario_service::deploy_skill_to_enabled_agents(store, skill_id).map_err(map_app_err)
+        })
+        .transpose()
 }
 
 fn install_local_action(
@@ -2019,10 +2526,14 @@ fn install_local_action(
     reference: &str,
     name: Option<&str>,
     active_scenario: Option<&str>,
-) -> anyhow::Result<(String, String, String, String)> {
-    let path = expand_path(reference)?;
+) -> anyhow::Result<InstallOutput> {
+    let mut path = expand_path(reference)?;
     if !path.exists() {
         bail!("local path does not exist: {}", path.display());
+    }
+    // Archives keep the installer's own handling; a folder must be one skill.
+    if path.is_dir() {
+        path = single_skill_dir(&path, &path)?;
     }
 
     let _lock = RepoLock::acquire_foreground("cli install local")?;
@@ -2041,7 +2552,14 @@ fn install_local_action(
     let install_name = result.name.clone();
     let skill_id = cmd::store_installed_skill_unlocked(store, &result, &metadata, active_scenario)
         .map_err(map_app_err)?;
-    Ok((skill_id, install_name, central_path, "local".to_string()))
+    let deployed = deploy_if_synced(store, &skill_id, active_scenario)?;
+    Ok((
+        skill_id,
+        install_name,
+        central_path,
+        "local".to_string(),
+        deployed,
+    ))
 }
 
 fn install_git_action(
@@ -2049,7 +2567,7 @@ fn install_git_action(
     repo_url: &str,
     name: Option<&str>,
     active_scenario: Option<&str>,
-) -> anyhow::Result<(String, String, String, String)> {
+) -> anyhow::Result<InstallOutput> {
     git_fetcher::validate_git_url(repo_url)?;
     let proxy_url = store.proxy_url();
     let parsed = git_fetcher::parse_git_source_resolved(repo_url, proxy_url.as_deref());
@@ -2062,10 +2580,11 @@ fn install_git_action(
         proxy_url.as_deref(),
         None,
     )?;
-    let result = (|| -> anyhow::Result<(String, String, String)> {
+    let result = (|| -> anyhow::Result<(String, String, String, Deployed)> {
         let _lock = RepoLock::acquire_foreground("cli install git")?;
-        let skill_dir = cmd::resolve_skill_dir(&temp_dir, parsed.subpath.as_deref(), None)
+        let resolved = cmd::resolve_skill_dir(&temp_dir, parsed.subpath.as_deref(), None)
             .map_err(map_app_err)?;
+        let skill_dir = single_skill_dir(&temp_dir, &resolved)?;
         let revision = git_fetcher::get_head_revision(&temp_dir)?;
         let install_result = installer::install_from_git_dir(&skill_dir, name)?;
         let metadata = cmd::InstallSourceMetadata {
@@ -2083,25 +2602,32 @@ fn install_git_action(
         let skill_id =
             cmd::store_installed_skill_unlocked(store, &install_result, &metadata, active_scenario)
                 .map_err(map_app_err)?;
-        Ok((skill_id, install_name, central_path))
+        let deployed = deploy_if_synced(store, &skill_id, active_scenario)?;
+        Ok((skill_id, install_name, central_path, deployed))
     })();
     git_fetcher::cleanup_temp(&temp_dir);
-    let (skill_id, install_name, central_path) = result?;
-    Ok((skill_id, install_name, central_path, "git".to_string()))
+    let (skill_id, install_name, central_path, deployed) = result?;
+    Ok((
+        skill_id,
+        install_name,
+        central_path,
+        "git".to_string(),
+        deployed,
+    ))
 }
 
 fn install_skillssh_action(
     store: &SkillStore,
     shorthand: &str,
     active_scenario: Option<&str>,
-) -> anyhow::Result<(String, String, String, String)> {
+) -> anyhow::Result<InstallOutput> {
     let (source, skill_id_field) = parse_skillssh_shorthand(shorthand)?;
     let proxy_url = store.proxy_url();
     let repo_url = format!("https://github.com/{}.git", source);
     let cancel = Arc::new(AtomicBool::new(false));
     let temp_dir =
         git_fetcher::clone_repo_ref(&repo_url, None, Some(&cancel), proxy_url.as_deref())?;
-    let result = (|| -> anyhow::Result<(String, String, String)> {
+    let result = (|| -> anyhow::Result<(String, String, String, Deployed)> {
         let _lock = RepoLock::acquire_foreground("cli install skillssh")?;
         let skill_dir =
             cmd::resolve_skill_dir(&temp_dir, None, Some(&skill_id_field)).map_err(map_app_err)?;
@@ -2126,11 +2652,18 @@ fn install_skillssh_action(
         let skill_id =
             cmd::store_installed_skill_unlocked(store, &install_result, &metadata, active_scenario)
                 .map_err(map_app_err)?;
-        Ok((skill_id, install_name, central_path))
+        let deployed = deploy_if_synced(store, &skill_id, active_scenario)?;
+        Ok((skill_id, install_name, central_path, deployed))
     })();
     git_fetcher::cleanup_temp(&temp_dir);
-    let (skill_id, install_name, central_path) = result?;
-    Ok((skill_id, install_name, central_path, "skillssh".to_string()))
+    let (skill_id, install_name, central_path, deployed) = result?;
+    Ok((
+        skill_id,
+        install_name,
+        central_path,
+        "skillssh".to_string(),
+        deployed,
+    ))
 }
 
 fn install_well_known_action(
@@ -2138,9 +2671,9 @@ fn install_well_known_action(
     site_url: &str,
     name: Option<&str>,
     active_scenario: Option<&str>,
-) -> anyhow::Result<(String, String, String, String)> {
+) -> anyhow::Result<InstallOutput> {
     let downloaded = well_known::download_site_skill(site_url, store.proxy_url().as_deref())?;
-    let result = (|| -> anyhow::Result<(String, String, String)> {
+    let result = (|| -> anyhow::Result<(String, String, String, Deployed)> {
         let _lock = RepoLock::acquire_foreground("cli install website skill")?;
         let (skill_id, install_result) = cmd::install_site_skill_dir(
             store,
@@ -2153,15 +2686,17 @@ fn install_well_known_action(
         )
         .map_err(map_app_err)?;
         let central_path = install_result.central_path.to_string_lossy().to_string();
-        Ok((skill_id, install_result.name, central_path))
+        let deployed = deploy_if_synced(store, &skill_id, active_scenario)?;
+        Ok((skill_id, install_result.name, central_path, deployed))
     })();
     well_known::cleanup_temp(&downloaded.temp_dir);
-    let (skill_id, install_name, central_path) = result?;
+    let (skill_id, install_name, central_path, deployed) = result?;
     Ok((
         skill_id,
         install_name,
         central_path,
         "well-known".to_string(),
+        deployed,
     ))
 }
 
@@ -2201,6 +2736,21 @@ fn dirs_home() -> anyhow::Result<PathBuf> {
 
 // ── update / check ────────────────────────────────────────────────────────
 
+/// The reports go to stdout either way; a failure among them makes the command
+/// fail too (stderr envelope, exit 1), as the manage-skills contract promises.
+/// The other skills' updates stay applied. A held-back update is not a failure.
+fn update_outcome(reports: &[UpdateReport]) -> anyhow::Result<()> {
+    let failed = reports.iter().filter(|r| r.error.is_some()).count();
+    if failed > 0 {
+        bail!(
+            "{failed} of {} skill update(s) failed; each report's `error` says why, \
+             and the rest were applied",
+            reports.len()
+        );
+    }
+    Ok(())
+}
+
 fn run_update(
     store: &SkillStore,
     reference: Option<&str>,
@@ -2211,60 +2761,91 @@ fn run_update(
     let mut reports = Vec::new();
 
     for skill in targets {
+        if all && skill.update_status == "source_gone" {
+            reports.push(UpdateReport {
+                update_status: skill.update_status.clone(),
+                skill_id: skill.id.clone(),
+                name: skill.name.clone(),
+                source_type: skill.source_type.clone(),
+                refreshed: false,
+                error: None,
+                skipped: true,
+                held_back_removals: Vec::new(),
+                kept_copies: Vec::new(),
+            });
+            continue;
+        }
         let report = match skill.source_type.as_str() {
             "git" | "skillssh" => {
                 match cmd::update_git_skill_internal(store, &skill.id, proxy_url.as_deref(), None, None) {
                     Ok(r) => UpdateReport {
+                        update_status: r.skill.update_status.clone(),
                         skill_id: skill.id.clone(),
                         name: skill.name.clone(),
                         source_type: skill.source_type.clone(),
                         refreshed: r.content_changed,
                         error: None,
+                        skipped: false,
                         held_back_removals: r
                             .pending_removals
                             .iter()
-                            .map(|p| format!("{}: {}", p.location, p.path))
+                            .map(|p| format!("library: {}", p.path))
                             .collect(),
+                        kept_copies: r.kept_copies,
                     },
                     Err(e) => UpdateReport {
+                        update_status: "error".to_string(),
                         skill_id: skill.id.clone(),
                         name: skill.name.clone(),
                         source_type: skill.source_type.clone(),
                         refreshed: false,
                         error: Some(e.message.clone()),
+                        skipped: false,
                         held_back_removals: Vec::new(),
+                        kept_copies: Vec::new(),
                     },
                 }
             }
             "local" | "import" => match cmd::reimport_local_skill_internal(store, &skill.id, None) {
                 Ok(r) => UpdateReport {
+                    update_status: r.skill.update_status.clone(),
                     skill_id: skill.id.clone(),
                     name: skill.name.clone(),
                     source_type: skill.source_type.clone(),
                     refreshed: r.pending_removals.is_empty(),
                     error: None,
+                    skipped: false,
                     held_back_removals: r
                         .pending_removals
                         .iter()
-                        .map(|p| format!("{}: {}", p.location, p.path))
+                        .map(|p| format!("library: {}", p.path))
                         .collect(),
+                    kept_copies: r.kept_copies,
                 },
                 Err(e) => UpdateReport {
+                    update_status: "error".to_string(),
                     skill_id: skill.id.clone(),
                     name: skill.name.clone(),
                     source_type: skill.source_type.clone(),
                     refreshed: false,
                     error: Some(e.message.clone()),
+                    skipped: false,
                     held_back_removals: Vec::new(),
+                    kept_copies: Vec::new(),
                 },
             },
             other => UpdateReport {
+                update_status: skill.update_status.clone(),
                 skill_id: skill.id.clone(),
                 name: skill.name.clone(),
                 source_type: skill.source_type.clone(),
                 refreshed: false,
-                error: Some(format!("source type '{other}' cannot be refreshed")),
+                // Naming the skill asks for this one; `--all` asks for every
+                // skill that can be refreshed, which this is not.
+                error: (!all).then(|| format!("source type '{other}' cannot be refreshed")),
+                skipped: all,
                 held_back_removals: Vec::new(),
+                kept_copies: Vec::new(),
             },
         };
         reports.push(report);
@@ -2297,6 +2878,7 @@ fn run_check(
                 update_status: skill.update_status.clone(),
                 last_check_error: skill.last_check_error.clone(),
                 skipped: true,
+                new_in_repo: Vec::new(),
             });
             continue;
         }
@@ -2312,6 +2894,7 @@ fn run_check(
                     update_status: dto.update_status,
                     last_check_error: dto.last_check_error,
                     skipped: false,
+                    new_in_repo: Vec::new(),
                 },
                 Err(e) => CheckReport {
                     skill_id: skill.id.clone(),
@@ -2320,11 +2903,18 @@ fn run_check(
                     update_status: "error".to_string(),
                     last_check_error: Some(e.message.clone()),
                     skipped: false,
+                    new_in_repo: Vec::new(),
                 },
             };
         reports.push(report);
     }
 
+    let new = new_repo_skills::new_repo_skills(store).map_err(map_app_err)?;
+    for report in &mut reports {
+        if let Some(skill) = store.get_skill_by_id(&report.skill_id)? {
+            report.new_in_repo = new_repo_skills::for_skill(&new, &skill).to_vec();
+        }
+    }
     Ok(reports)
 }
 
@@ -2365,16 +2955,19 @@ fn run_remove(
         }
     }
 
+    // Before the dry run returns: a preview must fail exactly where the real
+    // run would.
+    if !failed.is_empty() {
+        bail!("could not resolve every skill: {}", failed.join("; "));
+    }
     if dry_run {
         return Ok(RemoveReport {
             ok: true,
             deleted: ids.len(),
             failed,
             dry_run: true,
+            kept_copies: Vec::new(),
         });
-    }
-    if !failed.is_empty() {
-        bail!("could not resolve every skill: {}", failed.join("; "));
     }
     if !yes {
         bail!("refusing to delete {} skill(s) without --yes", ids.len());
@@ -2389,6 +2982,7 @@ fn run_remove(
         deleted: result.deleted,
         failed,
         dry_run: false,
+        kept_copies: result.kept_copies,
     })
 }
 
@@ -2488,28 +3082,16 @@ fn run_sync(
         });
     }
 
-    // Make preset active if it isn't, then sync.
-    let active = store.get_active_scenario_id()?;
-    if active.as_deref() != Some(preset.id.as_str()) {
-        store.set_active_scenario(&preset.id)?;
-    }
-
-    if let Some(t) = tool_key {
-        // Build targets locally and filter to the requested tool so we don't
-        // fan out to every enabled adapter (which is what
-        // sync_active_scenario_to_tool ends up doing via
-        // sync_skill_to_active_scenario).
-        let all_targets = scenario_service::collect_scenario_sync_targets(store, &preset.id)
-            .map_err(map_app_err)?;
-        let desired: Vec<_> = all_targets.into_iter().filter(|tg| tg.tool == t).collect();
-        let refusals =
-            scenario_service::sync_desired_targets(store, &desired).map_err(map_app_err)?;
-        scenario_service::refusals_to_error(refusals).map_err(map_app_err)?;
-    } else {
-        let refusals =
-            scenario_service::apply_scenario_to_default(store, &preset.id).map_err(map_app_err)?;
-        scenario_service::refusals_to_error(refusals).map_err(map_app_err)?;
-    }
+    // Deploys the preset's skills and nothing else: the active preset is not
+    // changed and no other preset's skills are removed. The exclusive switch
+    // is the legacy `presets apply`.
+    let desired: Vec<_> = scenario_service::collect_scenario_sync_targets(store, &preset.id)
+        .map_err(map_app_err)?
+        .into_iter()
+        .filter(|target| tool_key.is_none_or(|tool| target.tool == tool))
+        .collect();
+    let refusals = scenario_service::sync_desired_targets(store, &desired).map_err(map_app_err)?;
+    scenario_service::refusals_to_error(refusals).map_err(map_app_err)?;
 
     Ok(SyncReport {
         ok: true,
@@ -2678,6 +3260,15 @@ fn run_adopt(
         }
     }
 
+    // Checked before the dry run returns, so a preview never promises an
+    // adoption the real run would refuse.
+    if git_url.is_some() && candidates.len() != 1 {
+        bail!(
+            "--git-url requires exactly one adoptable skill, found {}",
+            candidates.len()
+        );
+    }
+
     if dry_run {
         return Ok(AdoptReport {
             ok: true,
@@ -2686,13 +3277,6 @@ fn run_adopt(
             candidates,
             skipped,
         });
-    }
-
-    if git_url.is_some() && candidates.len() != 1 {
-        bail!(
-            "--git-url requires exactly one adoptable skill, found {}",
-            candidates.len()
-        );
     }
 
     let mut adopted = Vec::new();
@@ -2736,6 +3320,7 @@ fn run_adopt(
             source_type,
             synced: false,
             preset_id: None,
+            not_deployed_to: Vec::new(),
         });
     }
 
@@ -3022,34 +3607,23 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
             let is_active = active.as_deref() == Some(preset.id.as_str());
             let count_before = count_synced_targets_for_preset(store, &preset.id)?;
 
+            // Legacy. Deactivating the active preset leaves no preset active
+            // (it no longer switches to another one). Deactivating any other
+            // keeps what the active preset still deploys, without redeploying
+            // the active preset.
             if is_active {
-                let next_active = replacement_preset_after_deactivate(store, &preset.id)?;
-                if let Some(next) = next_active.as_ref() {
-                    for refusal in scenario_service::apply_scenario_to_default(store, &next.id)
-                        .map_err(map_app_err)?
-                    {
-                        eprintln!("warning: {refusal}");
-                    }
-                } else {
-                    scenario_service::unsync_scenario_skills(store, &preset.id)
-                        .map_err(map_app_err)?;
-                    store.clear_active_scenario()?;
-                }
-            } else {
-                // Closing a non-active preset still tears down sync targets for
-                // any skills it shares with the active preset. Unsync this
-                // preset first, then re-sync the active preset so the shared
-                // targets are restored.
                 scenario_service::unsync_scenario_skills(store, &preset.id).map_err(map_app_err)?;
-                if let Some(active_id) = active.as_deref() {
-                    // The delete already happened; a refusal here must not fail
-                    // the command, only be reported.
-                    for refusal in scenario_service::sync_scenario_skills(store, active_id)
-                        .map_err(map_app_err)?
-                    {
-                        eprintln!("warning: {refusal}");
+                store.clear_active_scenario()?;
+            } else {
+                let kept = match active.as_deref() {
+                    Some(active_id) => {
+                        scenario_service::collect_scenario_sync_targets(store, active_id)
+                            .map_err(map_app_err)?
                     }
-                }
+                    None => Vec::new(),
+                };
+                scenario_service::unsync_obsolete_scenario_targets(store, &preset.id, &kept)
+                    .map_err(map_app_err)?;
             }
 
             let count_after = count_synced_targets_for_preset(store, &preset.id)?;
@@ -3073,15 +3647,17 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
             agents,
             dry_run,
         } => {
-            let report = run_preset_deployment(store, &reference, &agents, true, dry_run)?;
+            let report = run_preset_deployment(store, &reference, &agents, true, dry_run, false)?;
             print_json(&report, json);
         }
         PresetCommand::Undeploy {
             reference,
             agents,
+            force,
+            shared,
             dry_run,
         } => {
-            let report = run_preset_deployment(store, &reference, &agents, false, dry_run)?;
+            let report = undeploy_preset(store, &reference, &agents, dry_run, force, shared)?;
             print_json(&report, json);
         }
         PresetCommand::Status { reference, agents } => {
@@ -3222,9 +3798,10 @@ fn preset_status(
     let preset_info = preset_info_for(store, preset.clone())?;
     let skill_ids = store.get_skill_ids_for_scenario(&preset.id)?;
     let all_targets = store.get_all_targets()?;
-    let targets: std::collections::HashSet<(String, String)> = all_targets
+    let deployed_targets =
+        scenario_service::deployed_records(store, all_targets.clone()).map_err(map_app_err)?;
+    let targets: std::collections::HashSet<(String, String)> = deployed_targets
         .iter()
-        .filter(|target| target.status == "ok")
         .map(|target| (target.skill_id.clone(), target.tool.clone()))
         .collect();
     let infos = tool_service::list_tool_info(store);
@@ -3238,9 +3815,9 @@ fn preset_status(
             })
             .map(|agent| agent.key.clone())
             .collect();
-        for target in all_targets
+        for target in deployed_targets
             .iter()
-            .filter(|target| target.status == "ok" && skill_ids.contains(&target.skill_id))
+            .filter(|target| skill_ids.contains(&target.skill_id))
         {
             if !keys.contains(&target.tool) {
                 keys.push(target.tool.clone());
@@ -3287,12 +3864,15 @@ fn preset_status(
     })
 }
 
+/// `force` only matters for an undeploy: it deletes copies that hold content
+/// the library lacks instead of refusing them.
 fn run_preset_deployment(
     store: &SkillStore,
     reference: &str,
     requested_agents: &[String],
     deploy: bool,
     dry_run: bool,
+    force: bool,
 ) -> anyhow::Result<PresetDeploymentReport> {
     let preset = resolve_scenario(store, reference)?;
     let skill_ids = store.get_skill_ids_for_scenario(&preset.id)?;
@@ -3309,11 +3889,7 @@ fn run_preset_deployment(
         bail!("no enabled, installed coding agents found");
     }
     let pair_count = skill_ids.len() * agent_keys.len();
-    let existing: std::collections::HashSet<(String, String)> = existing_targets
-        .iter()
-        .filter(|target| !deploy || target.status == "ok")
-        .map(|target| (target.skill_id.clone(), target.tool.clone()))
-        .collect();
+    let existing = existing_pairs(store, &existing_targets, deploy)?;
     let changed: std::collections::HashSet<(String, String)> = skill_ids
         .iter()
         .flat_map(|skill_id| {
@@ -3336,20 +3912,31 @@ fn run_preset_deployment(
     if dry_run && deploy {
         scenario_service::preflight_add_skills_to_tools(store, &skill_ids, &agent_keys)
             .map_err(map_app_err)?;
+    } else if dry_run && !force {
+        scenario_service::refuse_edited_copies(store, &skill_ids, &agent_keys)
+            .map_err(map_app_err)?;
     } else if !dry_run {
-        scenario_service::apply_skills_to_tools(
+        let written = if deploy {
+            scenario_service::add_skills_to_tools(store, &skill_ids, &agent_keys)
+        } else {
+            let mode = if force {
+                scenario_service::BatchApplyMode::ForceRemove
+            } else {
+                scenario_service::BatchApplyMode::Remove
+            };
+            scenario_service::apply_skills_to_tools(store, &skill_ids, &agent_keys, mode)
+                .map(|_| Vec::new())
+        }
+        .map_err(map_app_err)?;
+        let verification = verify_deployment_state(
             store,
             &skill_ids,
             &agent_keys,
-            if deploy {
-                scenario_service::BatchApplyMode::Add
-            } else {
-                scenario_service::BatchApplyMode::Remove
-            },
-        )
-        .map_err(map_app_err)?;
-        let verification =
-            verify_deployment_state(store, &skill_ids, &agent_keys, deploy, &existing_targets)?;
+            deploy,
+            &existing_targets,
+            force,
+            &written,
+        )?;
         for skill_id in &skill_ids {
             let skill = store
                 .get_skill_by_id(skill_id)?
@@ -3433,16 +4020,6 @@ fn count_synced_targets_for_preset(store: &SkillStore, preset_id: &str) -> anyho
     Ok(count)
 }
 
-fn replacement_preset_after_deactivate(
-    store: &SkillStore,
-    deactivated_id: &str,
-) -> anyhow::Result<Option<app_lib::core::skill_store::ScenarioRecord>> {
-    let scenarios = store.get_all_scenarios()?;
-    Ok(scenarios
-        .into_iter()
-        .find(|scenario| scenario.id != deactivated_id))
-}
-
 fn resolve_scenario(
     store: &SkillStore,
     reference: &str,
@@ -3468,6 +4045,509 @@ fn resolve_scenario(
     }
 }
 
+// ── projects ──────────────────────────────────────────────────────────────
+
+/// `--skills-root` opens a separate, namespaced library database, which has
+/// no projects; running a project command there would report an empty list
+/// or "not registered" for every real project.
+fn reject_skills_root_for_projects(cli: &Cli) -> anyhow::Result<()> {
+    if matches!(cli.command, Commands::Projects(_)) && cli.skills_root.is_some() {
+        bail!(
+            "projects commands cannot be combined with --skills-root: it opens a separate library database that has no projects"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectListItem {
+    #[serde(flatten)]
+    project: project_cmd::ProjectDto,
+    path_exists: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectShowAgent {
+    key: String,
+    display_name: String,
+    shared_by: Vec<String>,
+    skills_dir: String,
+    installed: bool,
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectShowReport {
+    project: ProjectListItem,
+    agents: Vec<ProjectShowAgent>,
+    skills: Vec<app_lib::core::project_scanner::ProjectSkillInfo>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectAddReport {
+    ok: bool,
+    dry_run: bool,
+    /// None on a dry run: nothing was registered.
+    project_id: Option<String>,
+    name: String,
+    path: String,
+    created_dirs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectRemoveReport {
+    ok: bool,
+    dry_run: bool,
+    project_id: String,
+    name: String,
+    path: String,
+    removed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectTargetReport {
+    skill: String,
+    agent: String,
+    shared_by: Vec<String>,
+    path: String,
+    result: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_status: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectDeploymentReport {
+    ok: bool,
+    action: String,
+    dry_run: bool,
+    project_id: String,
+    project_path: String,
+    agents: Vec<String>,
+    preset: Option<String>,
+    skill_count: usize,
+    pair_count: usize,
+    changed_pairs: usize,
+    skills: Vec<String>,
+    targets: Vec<ProjectTargetReport>,
+    /// Undeploy only: requested skills with no copy in the selected directories.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_deployed: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectImportReport {
+    ok: bool,
+    dry_run: bool,
+    #[serde(flatten)]
+    result: project_cmd::ProjectImportResult,
+}
+
+fn run_projects(args: ProjectsArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
+    match args.command {
+        ProjectsCommand::List => print_json(&list_projects(store)?, json),
+        ProjectsCommand::Show { project, agent } => {
+            print_json(&show_project(store, &project, agent.as_deref())?, json)
+        }
+        ProjectsCommand::Add { path, dry_run } => print_json(&add_project(store, &path, dry_run)?, json),
+        ProjectsCommand::Remove { project, dry_run } => {
+            let record = resolve_project(store, &project)?;
+            if !dry_run {
+                project_cmd::remove_project_internal(store, record.id.clone()).map_err(map_app_err)?;
+            }
+            print_json(
+                &ProjectRemoveReport {
+                    ok: true,
+                    dry_run,
+                    project_id: record.id,
+                    name: record.name,
+                    path: record.path,
+                    removed: !dry_run,
+                },
+                json,
+            );
+        }
+        ProjectsCommand::Deploy {
+            project,
+            skills,
+            preset,
+            agents,
+            dry_run,
+        } => print_json(
+            &deploy_to_project(store, &project, &skills, preset.as_deref(), &agents, dry_run)?,
+            json,
+        ),
+        ProjectsCommand::Undeploy {
+            project,
+            skills,
+            preset,
+            agents,
+            force,
+            shared,
+            dry_run,
+        } => print_json(
+            &undeploy_from_project(
+                store,
+                &project,
+                &skills,
+                preset.as_deref(),
+                &agents,
+                force,
+                shared,
+                dry_run,
+            )?,
+            json,
+        ),
+        ProjectsCommand::Import {
+            project,
+            relative_path,
+            agent,
+            force,
+            dry_run,
+        } => print_json(
+            &import_from_project(store, &project, &relative_path, &agent, force, dry_run)?,
+            json,
+        ),
+    }
+    Ok(())
+}
+
+fn list_projects(store: &SkillStore) -> anyhow::Result<Vec<ProjectListItem>> {
+    Ok(project_cmd::get_projects_internal(store)
+        .map_err(map_app_err)?
+        .into_iter()
+        .map(|project| ProjectListItem {
+            path_exists: Path::new(&project.path).is_dir(),
+            project,
+        })
+        .collect())
+}
+
+/// Resolve `<project>`: id, then path (compared canonicalized, so `.` and
+/// trailing slashes work), then exact name. A path that is a directory but
+/// not registered gets told how to register it.
+fn resolve_project(
+    store: &SkillStore,
+    reference: &str,
+) -> anyhow::Result<app_lib::core::skill_store::ProjectRecord> {
+    let projects = store.get_all_projects()?;
+    if let Some(project) = projects.iter().find(|project| project.id == reference) {
+        return Ok(project.clone());
+    }
+
+    let canonical = dunce::canonicalize(reference).ok();
+    if let Some(project) = projects.iter().find(|project| {
+        project.path == reference
+            || canonical.as_ref().is_some_and(|canonical| {
+                dunce::canonicalize(&project.path).is_ok_and(|path| &path == canonical)
+            })
+    }) {
+        return Ok(project.clone());
+    }
+
+    let by_name: Vec<_> = projects.iter().filter(|project| project.name == reference).collect();
+    match by_name.as_slice() {
+        [project] => Ok((*project).clone()),
+        [] => match canonical.filter(|path| path.is_dir()) {
+            Some(path) => bail!(
+                "project not registered: {}; run `projects add {}` first",
+                path.display(),
+                path.display()
+            ),
+            None => bail!("project not found: {reference}; run `projects list` to see registered projects"),
+        },
+        candidates => bail!(
+            "project name is ambiguous: {reference}; use an id or path. Candidates: {}",
+            candidates
+                .iter()
+                .map(|project| format!("{} (id: {}, path: {})", project.name, project.id, project.path))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    }
+}
+
+fn show_project(
+    store: &SkillStore,
+    reference: &str,
+    agent: Option<&str>,
+) -> anyhow::Result<ProjectShowReport> {
+    let record = resolve_project(store, reference)?;
+    let project = list_projects(store)?
+        .into_iter()
+        .find(|item| item.project.id == record.id)
+        .ok_or_else(|| anyhow!("project summary missing"))?;
+    let groups = project_cmd::project_agent_groups(store, &record);
+    let agents = project_cmd::get_project_agent_targets_internal(store, record.id.clone())
+        .map_err(map_app_err)?
+        .into_iter()
+        .filter_map(|row| {
+            let group = groups.iter().find(|group| group.key == row.key)?;
+            Some(ProjectShowAgent {
+                shared_by: group.shared_by.clone(),
+                skills_dir: group.skills_root.clone(),
+                key: row.key,
+                display_name: row.display_name,
+                installed: row.installed,
+                enabled: row.enabled,
+            })
+        })
+        .collect();
+    let filter = match agent {
+        Some(agent) => Some(
+            project_cmd::project_agent_group(store, &record, agent)
+                .ok_or_else(|| anyhow!("unknown agent for this project: {agent}"))?
+                .key,
+        ),
+        None => None,
+    };
+    let skills = project_cmd::get_project_skills_internal(store, record.id.clone())
+        .map_err(map_app_err)?
+        .into_iter()
+        .filter(|skill| filter.as_ref().is_none_or(|key| &skill.agent == key))
+        .collect();
+    Ok(ProjectShowReport {
+        project,
+        agents,
+        skills,
+    })
+}
+
+fn add_project(store: &SkillStore, path: &Path, dry_run: bool) -> anyhow::Result<ProjectAddReport> {
+    let record = project_cmd::prepare_project_record(store, path).map_err(map_app_err)?;
+    let claude = Path::new(&record.path).join(".claude");
+    let created_dirs: Vec<String> = [claude.join("skills"), claude.join("skills-disabled")]
+        .into_iter()
+        .filter(|dir| !dir.is_dir())
+        .map(|dir| dir.to_string_lossy().to_string())
+        .collect();
+    let project_id = if dry_run {
+        None
+    } else {
+        // Pass what the caller gave, not the stored spelling: preparing the
+        // stored spelling again could resolve to a different directory on
+        // Windows (`\\?\C:\repo.` and `C:\repo`).
+        let dto = project_cmd::add_project_internal(store, path.to_string_lossy().to_string())
+            .map_err(map_app_err)?;
+        Some(dto.id)
+    };
+    Ok(ProjectAddReport {
+        ok: true,
+        dry_run,
+        project_id,
+        name: record.name,
+        path: record.path,
+        created_dirs,
+    })
+}
+
+/// Library skill ids from explicit refs, or a preset's current members.
+fn project_skill_selection(
+    store: &SkillStore,
+    references: &[String],
+    preset: Option<&str>,
+) -> anyhow::Result<(Vec<app_lib::core::skill_store::SkillRecord>, Option<String>)> {
+    match preset {
+        Some(preset) => {
+            let scenario = resolve_scenario(store, preset)?;
+            let skills = store.get_skills_for_scenario(&scenario.id)?;
+            if skills.is_empty() {
+                bail!("preset has no skills: {}", scenario.name);
+            }
+            Ok((skills, Some(scenario.name)))
+        }
+        None => Ok((resolve_skill_references(store, references)?, None)),
+    }
+}
+
+fn dedup_keys(keys: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in keys {
+        if !out.contains(key) {
+            out.push(key.clone());
+        }
+    }
+    out
+}
+
+fn deploy_to_project(
+    store: &SkillStore,
+    reference: &str,
+    references: &[String],
+    preset: Option<&str>,
+    agents: &[String],
+    dry_run: bool,
+) -> anyhow::Result<ProjectDeploymentReport> {
+    let record = resolve_project(store, reference)?;
+    let (skills, preset_name) = project_skill_selection(store, references, preset)?;
+    let skill_ids: Vec<String> = skills.iter().map(|skill| skill.id.clone()).collect();
+    let agents = dedup_keys(agents);
+
+    let plan = project_cmd::plan_project_deploy(store, &record.id, &skill_ids, &agents)
+        .map_err(map_app_err)?;
+    if let Some(conflict) = project_cmd::project_deploy_conflicts(&plan) {
+        return Err(map_app_err(conflict));
+    }
+    if !dry_run {
+        project_cmd::apply_project_deploy(store, &plan).map_err(map_app_err)?;
+    }
+
+    let mut targets = Vec::new();
+    for target in &plan {
+        let created = target.state == project_cmd::ProjectDeployState::Create;
+        if created && !dry_run {
+            if std::fs::symlink_metadata(&target.path).is_err() {
+                bail!("deployment incomplete: {} was not written", target.path);
+            }
+            store.log_audit(
+                AuditDraft::new("deploy")
+                    .skill(target.skill_id.clone(), target.skill.clone())
+                    .tool(target.agent.clone())
+                    .detail(format!("project {}", record.path))
+                    .ok(),
+            );
+        }
+        targets.push(ProjectTargetReport {
+            skill: target.skill.clone(),
+            agent: target.agent.clone(),
+            shared_by: target.shared_by.clone(),
+            path: target.path.clone(),
+            result: match (created, dry_run) {
+                (true, true) => "would_create",
+                (true, false) => "created",
+                (false, _) => "already_deployed",
+            }
+            .to_string(),
+            sync_status: target.sync_status.clone(),
+        });
+    }
+
+    Ok(ProjectDeploymentReport {
+        ok: true,
+        action: "deploy".to_string(),
+        dry_run,
+        project_id: record.id,
+        project_path: record.path,
+        agents,
+        preset: preset_name,
+        skill_count: skills.len(),
+        pair_count: plan.len(),
+        changed_pairs: targets.iter().filter(|t| t.result != "already_deployed").count(),
+        skills: skills.into_iter().map(|skill| skill.name).collect(),
+        targets,
+        not_deployed: Vec::new(),
+    })
+}
+
+fn undeploy_from_project(
+    store: &SkillStore,
+    reference: &str,
+    references: &[String],
+    preset: Option<&str>,
+    agents: &[String],
+    force: bool,
+    shared: bool,
+    dry_run: bool,
+) -> anyhow::Result<ProjectDeploymentReport> {
+    let record = resolve_project(store, reference)?;
+    let (skills, preset_name) = project_skill_selection(store, references, preset)?;
+    let skill_ids: Vec<String> = skills.iter().map(|skill| skill.id.clone()).collect();
+    let agents = dedup_keys(agents);
+
+    let plan = project_cmd::plan_project_undeploy(store, &record.id, &skill_ids, &agents)
+        .map_err(map_app_err)?;
+    if !shared && !agents.is_empty() {
+        let folders =
+            project_cmd::project_removals_shared_with_others(store, &record, &plan, &agents);
+        if !folders.is_empty() {
+            return Err(map_app_err(scenario_service::shared_folder_refusal(folders)));
+        }
+    }
+    if !force {
+        if let Some(conflict) = project_cmd::project_removal_conflicts(&plan) {
+            return Err(map_app_err(conflict));
+        }
+    }
+
+    let mut targets = Vec::new();
+    for target in &plan {
+        if !dry_run {
+            // The planned path, not a lookup by name: the enabled and
+            // disabled slots can hold different things.
+            project_cmd::remove_planned_project_copy(store, &record.id, target, force)
+                .map_err(map_app_err)?;
+            store.log_audit(
+                AuditDraft::new("undeploy")
+                    .skill(target.skill_id.clone(), target.skill.clone())
+                    .tool(target.agent.clone())
+                    .detail(format!("project {}", record.path))
+                    .ok(),
+            );
+        }
+        targets.push(ProjectTargetReport {
+            skill: target.skill.clone(),
+            agent: target.agent.clone(),
+            shared_by: target.shared_by.clone(),
+            path: target.path.clone(),
+            result: if dry_run { "would_remove" } else { "removed" }.to_string(),
+            sync_status: Some(target.sync_status.clone()),
+        });
+    }
+    let not_deployed = skills
+        .iter()
+        .filter(|skill| !plan.iter().any(|target| target.skill_id == skill.id))
+        .map(|skill| skill.name.clone())
+        .collect();
+
+    Ok(ProjectDeploymentReport {
+        ok: true,
+        action: "undeploy".to_string(),
+        dry_run,
+        project_id: record.id,
+        project_path: record.path,
+        agents,
+        preset: preset_name,
+        skill_count: skills.len(),
+        pair_count: targets.len(),
+        changed_pairs: targets.len(),
+        skills: skills.into_iter().map(|skill| skill.name).collect(),
+        targets,
+        not_deployed,
+    })
+}
+
+fn import_from_project(
+    store: &SkillStore,
+    reference: &str,
+    relative_path: &str,
+    agent: &str,
+    force: bool,
+    dry_run: bool,
+) -> anyhow::Result<ProjectImportReport> {
+    let record = resolve_project(store, reference)?;
+    let result = if dry_run {
+        let plan = project_cmd::plan_project_import(store, &record.id, relative_path, agent)
+            .map_err(map_app_err)?;
+        if let Some(refusal) = project_cmd::project_import_refusal(&plan, force) {
+            return Err(map_app_err(refusal));
+        }
+        plan
+    } else {
+        project_cmd::import_project_skill_to_center_internal(
+            store,
+            record.id.clone(),
+            relative_path.to_string(),
+            agent.to_string(),
+            force,
+        )
+        .map_err(map_app_err)?
+    };
+    Ok(ProjectImportReport {
+        ok: true,
+        dry_run,
+        result,
+    })
+}
+
 // ── git ───────────────────────────────────────────────────────────────────
 
 fn run_git(
@@ -3476,31 +4556,26 @@ fn run_git(
     has_skills_root: bool,
     json: bool,
 ) -> anyhow::Result<()> {
+    // The app applies the saved git engine (git2 / system) and proxy before
+    // anything that can reach the network; the CLI does the same.
+    git_cmd::sync_engine_pref(store);
     match args.command {
         GitCommand::Status => {
             print_json(&git_backup::get_status(&central_repo::skills_dir())?, json)
         }
         GitCommand::Init => {
-            // No settings store on this path; the hostname default matches
-            // what the GUI derives, and the GUI reconciles the repo identity
-            // on its next backup anyway.
-            git_backup::init_repo(
-                &central_repo::skills_dir(),
-                &git_backup::default_device_name(),
-            )?;
+            git_cmd::init_backup_repo(store)?;
             print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
         }
         GitCommand::Clone { url } => {
-            let target = central_repo::skills_dir();
-            if has_skills_root {
-                git_backup::clone_into_strict(&target, &url)?;
-            } else {
-                git_backup::clone_into(&target, &url)?;
-            }
-            print_json(&git_backup::get_status(&target)?, json);
+            // `--skills-root` may point anywhere, so a populated folder that is
+            // not a repo is refused rather than merged into the clone.
+            git_cmd::clone_backup(store, &url, has_skills_root)?;
+            print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
+            print_deploy_hint(json);
         }
         GitCommand::SetRemote { url } => {
-            git_backup::set_remote(&central_repo::skills_dir(), &url)?;
+            git_cmd::set_backup_remote(store, &url)?;
             print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
         }
         GitCommand::Pull => {
@@ -3529,8 +4604,7 @@ fn run_git(
             print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
         }
         GitCommand::Commit { message } => {
-            git_backup::commit_all(&central_repo::skills_dir(), &message)?;
-            let tag = git_backup::create_snapshot_tag(&central_repo::skills_dir())?;
+            let tag = git_cmd::commit_backup_snapshot(store, &message)?;
             print_json(&serde_json::json!({"ok": true, "tag": tag}), json);
         }
         GitCommand::Versions { limit } => print_json(
@@ -3538,8 +4612,9 @@ fn run_git(
             json,
         ),
         GitCommand::Restore { tag } => {
-            git_backup::restore_snapshot_version(&central_repo::skills_dir(), &tag)?;
+            git_cmd::restore_backup_version(store, &tag)?;
             print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
+            print_deploy_hint(json);
         }
         GitCommand::PruneSyncRefs => {
             let removed = git_backup::prune_hidden_refs_on_remote(&central_repo::skills_dir())?;
@@ -3550,6 +4625,17 @@ fn run_git(
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────
+
+/// A restore leaves the agents' folders alone; say how to deploy. On stderr
+/// and only without `--json`, so the JSON on stdout stays as it was.
+fn print_deploy_hint(json: bool) {
+    if !json {
+        eprintln!(
+            "Nothing was deployed to agents. Deploy with `presets deploy <PRESET> --agent <AGENT>` \
+             or `skills deploy <SKILL> --agent <AGENT>`."
+        );
+    }
+}
 
 /// Keep the `AppError` itself in the chain rather than only its sentence:
 /// `main` downcasts it to emit a machine-readable JSON envelope for the kinds
@@ -3562,6 +4648,18 @@ fn run_git(
 /// an agent can say which directory is blocking and offer the way out (#363).
 fn error_envelope(err: &anyhow::Error) -> serde_json::Value {
     let message = format!("{err:#}");
+    if let Some(selection) = err.downcast_ref::<SkillSelectionError>() {
+        let mut value = serde_json::json!({
+            "ok": false,
+            "code": selection.code,
+            "message": message.clone(),
+            "error": message,
+        });
+        if !selection.candidates.is_empty() {
+            value["details"] = serde_json::json!({ "candidates": selection.candidates });
+        }
+        return value;
+    }
     match err.downcast_ref::<AppError>() {
         Some(app_err) if app_err.details.is_some() => {
             let mut value = serde_json::to_value(app_err).unwrap();
@@ -3632,6 +4730,83 @@ mod tests {
         assert_eq!(envelope["code"], "COMMAND_FAILED");
         assert_eq!(envelope["message"], "no agent key provided");
         assert!(envelope.get("details").is_none());
+    }
+
+    fn write_skill(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
+    }
+
+    /// `skills install <repo>` on a repository that groups its skills under
+    /// `skills/` used to copy that whole folder in as one skill and report
+    /// success. It must refuse and name the skills to choose from instead.
+    #[test]
+    fn a_source_with_several_skills_is_refused_with_its_candidates() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path();
+        write_skill(&repo.join("skills/alpha"), "alpha");
+        write_skill(&repo.join("skills/beta"), "beta-name");
+
+        let err = single_skill_dir(repo, &repo.join("skills")).unwrap_err();
+        let envelope = error_envelope(&err);
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["code"], "MULTIPLE_SKILLS_FOUND");
+        let candidates = envelope["details"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        // Relative to the repository root, so the path can go straight into a
+        // `…/tree/<branch>/<path>` URL.
+        assert_eq!(candidates[0]["path"], "skills/alpha");
+        assert_eq!(candidates[0]["name"], "alpha");
+        assert_eq!(candidates[1]["path"], "skills/beta");
+        assert_eq!(candidates[1]["name"], "beta-name");
+    }
+
+    #[test]
+    fn a_source_with_no_skill_is_refused() {
+        let tmp = tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("docs")).unwrap();
+
+        let err = single_skill_dir(tmp.path(), tmp.path()).unwrap_err();
+        let envelope = error_envelope(&err);
+        assert_eq!(envelope["code"], "SKILL_NOT_FOUND");
+        assert!(envelope.get("details").is_none());
+    }
+
+    #[test]
+    fn a_source_with_one_skill_resolves_to_it() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        write_skill(root, "root-skill");
+        assert_eq!(single_skill_dir(root, root).unwrap(), root);
+
+        let nested = tempdir().unwrap();
+        write_skill(&nested.path().join("skills/only"), "only");
+        assert_eq!(
+            single_skill_dir(nested.path(), nested.path()).unwrap(),
+            nested.path().join("skills/only")
+        );
+    }
+
+    /// The scan follows directory links, so a link to a skill elsewhere on
+    /// disk must not count as one of the source's skills.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_skill_outside_the_source_is_not_a_candidate() {
+        let outside = tempdir().unwrap();
+        write_skill(&outside.path().join("elsewhere"), "elsewhere");
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        write_skill(&root.join("skills/inside"), "inside");
+        std::os::unix::fs::symlink(
+            outside.path().join("elsewhere"),
+            root.join("skills/linked"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            single_skill_dir(root, &root.join("skills")).unwrap(),
+            root.join("skills/inside")
+        );
     }
 
     use super::*;
@@ -3865,6 +5040,7 @@ mod tests {
                 skills_dir: target_root.to_string_lossy().to_string(),
                 project_relative_skills_dir: None,
                 category: ToolCategory::Coding,
+                icon: None,
             }],
         )
         .unwrap();
@@ -3924,11 +5100,18 @@ mod tests {
             &["test_agent".to_string()],
             true,
             true,
+            false,
         )
         .unwrap_err();
-        let preset_err =
-            run_preset_deployment(&store, "Demo", &["test_agent".to_string()], true, true)
-                .unwrap_err();
+        let preset_err = run_preset_deployment(
+            &store,
+            "Demo",
+            &["test_agent".to_string()],
+            true,
+            true,
+            false,
+        )
+        .unwrap_err();
         let sync_err = run_sync(&store, Some("Demo"), Some("test_agent"), true).unwrap_err();
         assert_eq!(store.get_active_scenario_id().unwrap(), None);
         assert!(store.get_all_targets().unwrap().is_empty());
@@ -3938,11 +5121,18 @@ mod tests {
             &["test_agent".to_string()],
             true,
             false,
+            false,
         )
         .unwrap_err();
-        let real_preset_err =
-            run_preset_deployment(&store, "Demo", &["test_agent".to_string()], true, false)
-                .unwrap_err();
+        let real_preset_err = run_preset_deployment(
+            &store,
+            "Demo",
+            &["test_agent".to_string()],
+            true,
+            false,
+            false,
+        )
+        .unwrap_err();
         let real_sync_err = run_sync(&store, Some("Demo"), Some("test_agent"), false).unwrap_err();
         for error in [
             skill_err,
@@ -4056,6 +5246,996 @@ mod tests {
         ));
     }
 
+    /// One library skill `demo` and one custom agent `test_agent` deploying to
+    /// `<tmp>/agent-skills`, with `sync_mode` set to `mode`.
+    fn point_test_agent_at(store: &SkillStore, root: &Path) {
+        tool_service::set_custom_tools(
+            store,
+            &[CustomToolDef {
+                key: "test_agent".to_string(),
+                display_name: "Test Agent".to_string(),
+                skills_dir: root.to_string_lossy().to_string(),
+                project_relative_skills_dir: None,
+                category: ToolCategory::Coding,
+                icon: None,
+            }],
+        )
+        .unwrap();
+        // Built-in agents resolve under the real `$HOME`: a command run without
+        // `--agent` would deploy the fixture into the developer's own agents.
+        let builtins: Vec<String> = app_lib::core::tool_adapters::default_tool_adapters()
+            .into_iter()
+            .map(|adapter| adapter.key)
+            .collect();
+        store
+            .set_setting("disabled_tools", &serde_json::to_string(&builtins).unwrap())
+            .unwrap();
+    }
+
+    /// Undeploying one of two agents that read a folder either dropped its
+    /// record while it still loaded the skill, or took the skill from the other
+    /// one without a word.
+    #[test]
+    fn an_undeploy_from_a_shared_folder_needs_shared() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let mut agents = tool_service::get_custom_tools(&store);
+        agents.push(CustomToolDef {
+            key: "neighbour".to_string(),
+            display_name: "Neighbour".to_string(),
+            ..agents[0].clone()
+        });
+        tool_service::set_custom_tools(&store, &agents).unwrap();
+        // A disabled agent still reads its folder.
+        let mut disabled = tool_service::get_disabled_tools(&store);
+        disabled.push("neighbour".to_string());
+        store
+            .set_setting("disabled_tools", &serde_json::to_string(&disabled).unwrap())
+            .unwrap();
+        store
+            .insert_scenario(&ScenarioRecord {
+                id: "web".to_string(),
+                name: "Web".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store.add_skill_to_scenario("web", "skill-demo").unwrap();
+        let copy = root.join("demo");
+        let deploy = |agents: &[&str]| {
+            let agents: Vec<String> = agents.iter().map(|key| key.to_string()).collect();
+            scenario_service::add_skills_to_tools(&store, &["skill-demo".to_string()], &agents)
+                .unwrap();
+        };
+        let undeploy = |preset: bool, agents: &[&str], dry_run: bool, shared: bool| {
+            let agents: Vec<String> = agents.iter().map(|key| key.to_string()).collect();
+            if preset {
+                undeploy_preset(&store, "web", &agents, dry_run, false, shared).map(|r| r.agents)
+            } else {
+                undeploy_skills(&store, &["demo".to_string()], &agents, dry_run, false, shared)
+                    .map(|r| r.agents)
+            }
+        };
+        let refused = |result: anyhow::Result<Vec<String>>| {
+            let envelope = error_envelope(&result.unwrap_err());
+            assert_eq!(envelope["code"], "TARGET_CONFLICT");
+            let conflicts = envelope["details"]["conflicts"].as_array().unwrap().clone();
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0]["path"], copy.to_string_lossy().as_ref());
+            assert_eq!(conflicts[0]["reason"], "is also read by neighbour");
+            assert!(copy.join("SKILL.md").is_file());
+        };
+
+        // The skill is there for both, whichever of them it was deployed to.
+        deploy(&["test_agent"]);
+        let conflict = undeploy(false, &["neighbour"], false, false).unwrap_err();
+        assert!(format!("{conflict:#}").contains("is also read by test_agent"));
+        undeploy(false, &["neighbour"], false, true).unwrap();
+        assert!(!copy.exists());
+
+        for preset in [false, true] {
+            deploy(&["test_agent"]);
+            // The neighbour has a record there, or only reads the folder.
+            for neighbour_recorded in [false, true] {
+                if neighbour_recorded {
+                    let row = store.get_all_targets().unwrap().remove(0);
+                    store
+                        .insert_target(&app_lib::core::skill_store::SkillTargetRecord {
+                            id: "neighbour".to_string(),
+                            tool: "neighbour".to_string(),
+                            ..row
+                        })
+                        .unwrap();
+                }
+                let rows = store.get_all_targets().unwrap().len();
+                refused(undeploy(preset, &["test_agent"], true, false));
+                refused(undeploy(preset, &["test_agent"], false, false));
+                assert_eq!(store.get_all_targets().unwrap().len(), rows);
+            }
+
+            assert_eq!(
+                undeploy(preset, &["test_agent"], false, true).unwrap(),
+                ["test_agent", "neighbour"]
+            );
+            assert!(!copy.exists());
+            assert!(store.get_all_targets().unwrap().is_empty());
+
+            // Naming everyone who reads it says the same thing.
+            deploy(&["test_agent"]);
+            undeploy(preset, &["test_agent", "neighbour"], false, false).unwrap();
+            assert!(!copy.exists());
+        }
+
+        // Everywhere leaves nobody out.
+        deploy(&["test_agent"]);
+        undeploy(true, &[], false, false).unwrap();
+        assert!(!copy.exists());
+    }
+
+    /// `--shared` is about the folder: what the other agent has elsewhere stays.
+    /// And an agent that moved away takes nothing from those still there.
+    #[test]
+    fn a_shared_undeploy_leaves_other_folders_alone() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let point = |own: &Path, neighbour: &Path| {
+            let first = tool_service::get_custom_tools(&store).remove(0);
+            let agent = |key: &str, dir: &Path| CustomToolDef {
+                key: key.to_string(),
+                skills_dir: dir.to_string_lossy().to_string(),
+                ..first.clone()
+            };
+            tool_service::set_custom_tools(
+                &store,
+                &[agent("test_agent", own), agent("neighbour", neighbour)],
+            )
+            .unwrap();
+        };
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let both = ["test_agent".to_string(), "neighbour".to_string()];
+        let demo = ["demo".to_string()];
+        point(&root, &elsewhere);
+        scenario_service::add_skills_to_tools(&store, &["skill-demo".to_string()], &both).unwrap();
+
+        // The neighbour now reads the shared folder; its record is elsewhere.
+        point(&root, &root);
+        undeploy_skills(&store, &demo, &both[..1], false, false, false).unwrap_err();
+        let report = undeploy_skills(&store, &demo, &both[..1], false, false, true).unwrap();
+        assert_eq!(report.agents, both[..1]);
+        assert!(!root.join("demo").exists());
+        assert!(elsewhere.join("demo/SKILL.md").is_file());
+
+        // Both in one folder, then the first one moves away.
+        scenario_service::add_skills_to_tools(&store, &["skill-demo".to_string()], &both).unwrap();
+        point(&elsewhere, &root);
+        undeploy_skills(&store, &demo, &both[..1], false, false, false).unwrap();
+        assert!(root.join("demo/SKILL.md").is_file());
+
+        // In a batch the neighbour's other skill, in its old folder, is not
+        // part of the deal. One at a time it does not come up.
+        let library = tmp.path().join("central/other");
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("SKILL.md"), "---\nname: other\n---\n").unwrap();
+        let demo_record = store.get_skill_by_id("skill-demo").unwrap().unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "skill-other".to_string(),
+                name: "other".to_string(),
+                central_path: library.to_string_lossy().to_string(),
+                source_ref: None,
+                ..demo_record
+            })
+            .unwrap();
+        point(&root, &elsewhere);
+        scenario_service::add_skills_to_tools(&store, &["skill-other".to_string()], &both).unwrap();
+        point(&root, &root);
+        scenario_service::add_skills_to_tools(&store, &["skill-demo".to_string()], &both).unwrap();
+        let batch = ["demo".to_string(), "other".to_string()];
+        let rows = store.get_all_targets().unwrap().len();
+        let err = undeploy_skills(&store, &batch, &both[..1], false, false, true).unwrap_err();
+        assert!(format!("{err:#}").contains("one at a time"), "{err:#}");
+        assert_eq!(store.get_all_targets().unwrap().len(), rows);
+        undeploy_skills(&store, &demo, &both[..1], false, false, true).unwrap();
+        assert!(!root.join("demo").exists());
+        assert!(elsewhere.join("other/SKILL.md").is_file());
+    }
+
+    /// `skills undeploy` and `presets undeploy` deleted a copy the user had
+    /// written into. They now refuse with the machine-readable conflict and
+    /// change nothing, in the dry run as in the real run; `--force` deletes
+    /// it. An unedited copy goes without `--force`.
+    #[test]
+    fn undeploy_refuses_an_edited_copy_unless_forced() {
+        for command in ["skills", "presets"] {
+            let tmp = tempdir().unwrap();
+            let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+            store
+                .insert_scenario(&ScenarioRecord {
+                    id: "preset-demo".to_string(),
+                    name: "Demo".to_string(),
+                    description: None,
+                    icon: None,
+                    sort_order: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            store
+                .add_skill_to_scenario("preset-demo", "skill-demo")
+                .unwrap();
+            let agents = ["test_agent".to_string()];
+            let undeploy = |dry_run: bool, force: bool| -> anyhow::Result<(usize, Vec<String>)> {
+                Ok(if command == "skills" {
+                    let report = run_skill_deployment(
+                        &store,
+                        &["demo".to_string()],
+                        &agents,
+                        false,
+                        dry_run,
+                        force,
+                    )?;
+                    (report.changed_pairs, report.preserved)
+                } else {
+                    let report =
+                        run_preset_deployment(&store, "Demo", &agents, false, dry_run, force)?;
+                    (report.changed_pairs, report.preserved)
+                })
+            };
+            let deploy = || {
+                run_skill_deployment(&store, &["demo".to_string()], &agents, true, false, false)
+                    .unwrap()
+            };
+            let copy = root.join("demo");
+
+            deploy();
+            fs::write(copy.join("notes.md"), "user edit").unwrap();
+            for dry_run in [true, false] {
+                let err = undeploy(dry_run, false).unwrap_err();
+                let envelope = error_envelope(&err);
+                assert_eq!(
+                    envelope["code"], "TARGET_CONFLICT",
+                    "{command} dry_run={dry_run}"
+                );
+                assert_eq!(
+                    envelope["details"]["conflicts"][0]["path"],
+                    copy.to_string_lossy().as_ref()
+                );
+                assert_eq!(
+                    fs::read_to_string(copy.join("notes.md")).unwrap(),
+                    "user edit"
+                );
+                assert_eq!(store.get_all_targets().unwrap().len(), 1, "{command}");
+            }
+            assert_eq!(undeploy(true, true).unwrap().0, 1, "{command}");
+            assert!(copy.exists(), "{command}: a forced dry run writes nothing");
+
+            let (_, preserved) = undeploy(false, true).unwrap();
+            assert!(preserved.is_empty(), "{command}");
+            assert!(!copy.exists(), "{command}: --force deletes the copy");
+            assert!(store.get_all_targets().unwrap().is_empty(), "{command}");
+
+            deploy();
+            undeploy(false, false).unwrap();
+            assert!(
+                !copy.exists(),
+                "{command}: an unedited copy needs no --force"
+            );
+        }
+    }
+
+    /// The agent folder was linked into the library after the copy was
+    /// recorded. `--force` keeps the library's directory, and the CLI reports
+    /// it as kept on purpose, not as a failed delete.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_undeploy_keeps_the_library_and_says_so() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let agents = ["test_agent".to_string()];
+        let run = |deploy: bool, force: bool| {
+            run_skill_deployment(&store, &["demo".to_string()], &agents, deploy, false, force)
+        };
+        run(true, false).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("central"), &root).unwrap();
+
+        let report = run(false, true).unwrap();
+        assert_eq!(
+            report.preserved,
+            vec![root.join("demo").to_string_lossy().to_string()]
+        );
+        assert!(tmp.path().join("central/demo/SKILL.md").is_file());
+    }
+
+    /// `sync_mode_fixture` plus a second library skill `other`, and two
+    /// presets: "Demo" = `demos`, "Other" = `others`.
+    fn two_preset_fixture(tmp: &Path, demos: &[&str], others: &[&str]) -> (SkillStore, PathBuf) {
+        let (store, root) = sync_mode_fixture(tmp, "copy");
+        let mut other = store.get_skill_by_id("skill-demo").unwrap().unwrap();
+        let other_dir = tmp.join("central/other");
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(other_dir.join("SKILL.md"), "---\nname: other\n---\n").unwrap();
+        other.id = "skill-other".to_string();
+        other.name = "other".to_string();
+        other.central_path = other_dir.to_string_lossy().to_string();
+        other.source_ref = Some(other.central_path.clone());
+        store.insert_skill(&other).unwrap();
+        for (id, name, members) in [
+            ("preset-demo", "Demo", demos),
+            ("preset-other", "Other", others),
+        ] {
+            store
+                .insert_scenario(&ScenarioRecord {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: None,
+                    icon: None,
+                    sort_order: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            for skill in members {
+                store.add_skill_to_scenario(id, skill).unwrap();
+            }
+        }
+        (store, root)
+    }
+
+    fn preset_command(store: &SkillStore, command: PresetCommand) {
+        run_presets(PresetArgs { command }, store, true).unwrap();
+    }
+
+    /// `presets deactivate` of the active preset switched to another preset
+    /// and deployed it. It leaves no preset active now and deploys nothing.
+    #[test]
+    fn deactivating_the_active_preset_no_longer_switches_to_another() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = two_preset_fixture(tmp.path(), &["skill-demo"], &["skill-other"]);
+        preset_command(
+            &store,
+            PresetCommand::Apply {
+                reference: "Demo".into(),
+            },
+        );
+        assert!(root.join("demo").exists());
+
+        preset_command(
+            &store,
+            PresetCommand::Deactivate {
+                reference: "Demo".into(),
+            },
+        );
+
+        assert_eq!(store.get_active_scenario_id().unwrap(), None);
+        assert!(!root.join("demo").exists());
+        assert!(
+            !root.join("other").exists(),
+            "it switched to the other preset"
+        );
+    }
+
+    /// Deactivating a preset that is not the active one keeps the skills the
+    /// active preset deploys and removes the rest.
+    #[test]
+    fn deactivating_another_preset_keeps_what_the_active_one_deploys() {
+        let tmp = tempdir().unwrap();
+        let (store, root) =
+            two_preset_fixture(tmp.path(), &["skill-demo", "skill-other"], &["skill-demo"]);
+        preset_command(
+            &store,
+            PresetCommand::Apply {
+                reference: "Other".into(),
+            },
+        );
+        run_preset_deployment(
+            &store,
+            "Demo",
+            &["test_agent".to_string()],
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(root.join("other").exists());
+
+        preset_command(
+            &store,
+            PresetCommand::Deactivate {
+                reference: "Demo".into(),
+            },
+        );
+
+        assert!(root.join("demo").exists(), "the active preset's skill went");
+        assert!(!root.join("other").exists());
+        assert_eq!(
+            store.get_active_scenario_id().unwrap().as_deref(),
+            Some("preset-other")
+        );
+    }
+
+    /// `skills sync --preset` made the preset active and removed the old
+    /// active preset's skills. It only adds now.
+    #[test]
+    fn skills_sync_adds_a_preset_without_switching_to_it() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = two_preset_fixture(tmp.path(), &["skill-demo"], &["skill-other"]);
+        preset_command(
+            &store,
+            PresetCommand::Apply {
+                reference: "Demo".into(),
+            },
+        );
+
+        let report = run_sync(&store, Some("Other"), None, false).unwrap();
+
+        assert!(report.ok);
+        assert!(root.join("other").exists());
+        assert!(
+            root.join("demo").exists(),
+            "it removed the active preset's skill"
+        );
+        assert_eq!(
+            store.get_active_scenario_id().unwrap().as_deref(),
+            Some("preset-demo")
+        );
+    }
+
+    /// The library location is process-wide; tests that move it take turns.
+    static LIBRARY_OVERRIDE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `skills install <tmp>/src/demo --sync-preset Work`, end to end, into a
+    /// library under `tmp`, with `test_agent` deploying to
+    /// `<tmp>/agent-skills`. `prepare` runs first, on the store and that root.
+    fn install_with_sync_preset(
+        tmp: &Path,
+        prepare: impl FnOnce(&SkillStore, &Path),
+    ) -> (serde_json::Value, PathBuf, SkillStore) {
+        let _turn = LIBRARY_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        central_repo::set_runtime_base_dir_override(Some(tmp.join("library")));
+        fs::create_dir_all(central_repo::skills_dir()).unwrap();
+        let store = SkillStore::new(&tmp.join("skills.db")).unwrap();
+        let root = tmp.join("agent-skills");
+        fs::create_dir_all(&root).unwrap();
+        point_test_agent_at(&store, &root);
+        store.set_setting("sync_mode", "copy").unwrap();
+        store
+            .insert_scenario(&ScenarioRecord {
+                id: "preset-work".to_string(),
+                name: "Work".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        let source = tmp.join("src/demo");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: demo\ndescription: test skill\n---\n",
+        )
+        .unwrap();
+        prepare(&store, &root);
+
+        let report = run_install(
+            &store,
+            &source.to_string_lossy(),
+            None,
+            InstallKind::Local,
+            SyncTarget::Specific("Work".to_string()),
+        );
+        central_repo::set_runtime_base_dir_override(None);
+        (serde_json::to_value(report.unwrap()).unwrap(), root, store)
+    }
+
+    /// `install --sync` reported `synced: true` from the request alone, even
+    /// when the deploy was refused, and later from records an earlier
+    /// deployment left. It reports what the deploy did now.
+    #[test]
+    fn install_sync_preset_reports_a_full_deploy() {
+        let tmp = tempdir().unwrap();
+        let (report, root, store) = install_with_sync_preset(tmp.path(), |_, _| {});
+
+        assert_eq!(report["synced"], true);
+        assert_eq!(report["preset_id"], "preset-work");
+        assert!(report.get("not_deployed_to").is_none(), "{report}");
+        assert!(root.join("demo/SKILL.md").is_file());
+        let skill_id = report["skill_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            store.get_skill_ids_for_scenario("preset-work").unwrap(),
+            [skill_id]
+        );
+    }
+
+    #[test]
+    fn install_sync_preset_reports_an_agent_it_could_not_deploy_to() {
+        let tmp = tempdir().unwrap();
+        let second = tmp.path().join("second-skills");
+        // An unmanaged folder where test_agent's deploy would go: refused.
+        // second_agent, listed after it, still gets the skill.
+        let (report, root, _) = install_with_sync_preset(tmp.path(), |store, root| {
+            fs::create_dir_all(root.join("demo")).unwrap();
+            fs::create_dir_all(&second).unwrap();
+            let mut tools = tool_service::get_custom_tools(store);
+            tools.push(CustomToolDef {
+                key: "second_agent".to_string(),
+                display_name: "Second Agent".to_string(),
+                skills_dir: second.to_string_lossy().to_string(),
+                project_relative_skills_dir: None,
+                category: ToolCategory::Coding,
+                icon: None,
+            });
+            tool_service::set_custom_tools(store, &tools).unwrap();
+        });
+
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["synced"], false);
+        assert_eq!(report["not_deployed_to"], serde_json::json!(["test_agent"]));
+        assert!(!root.join("demo/SKILL.md").exists());
+        assert!(second.join("demo/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn install_sync_preset_with_no_enabled_agent_is_not_synced() {
+        let tmp = tempdir().unwrap();
+        let (report, _root, _) = install_with_sync_preset(tmp.path(), |store, _| {
+            let mut disabled = tool_service::get_disabled_tools(store);
+            disabled.push("test_agent".to_string());
+            tool_service::set_disabled_tools(store, &disabled).unwrap();
+        });
+
+        assert_eq!(report["synced"], false);
+        assert!(report.get("not_deployed_to").is_none(), "{report}");
+    }
+
+    /// A redeploy that fails over the agent's own earlier record is reported
+    /// as failed, not as deployed on the strength of that record.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_redeploy_over_an_old_record_is_reported() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let outcome =
+            app_lib::core::scenario_service::deploy_skill_to_enabled_agents(&store, "skill-demo")
+                .unwrap();
+        assert_eq!(outcome.failed, Vec::<String>::new());
+        // New library content, and something foreign where the copy was.
+        let mut skill = store.get_skill_by_id("skill-demo").unwrap().unwrap();
+        skill.content_hash = Some("v2".to_string());
+        store
+            .update_skill_after_reinstall(
+                &skill.id,
+                &skill.name,
+                skill.description.as_deref(),
+                &skill.source_type,
+                skill.source_ref.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                skill.content_hash.as_deref(),
+                &skill.update_status,
+            )
+            .unwrap();
+        fs::remove_dir_all(root.join("demo")).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("demo")).unwrap();
+
+        let outcome =
+            app_lib::core::scenario_service::deploy_skill_to_enabled_agents(&store, "skill-demo")
+                .unwrap();
+
+        assert_eq!(outcome.agents, ["test_agent"]);
+        assert_eq!(outcome.failed, ["test_agent"]);
+    }
+
+    /// With no active preset (launches no longer pick one), `install --sync`
+    /// installed library-only and exited 0. It fails before installing now.
+    #[test]
+    fn install_sync_without_an_active_preset_fails_before_installing() {
+        let tmp = tempdir().unwrap();
+        let (store, _root) = sync_mode_fixture(tmp.path(), "copy");
+        let missing = tmp.path().join("not-installed");
+
+        let err = run_install(
+            &store,
+            &missing.to_string_lossy(),
+            None,
+            InstallKind::Local,
+            SyncTarget::Active,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("no active preset"), "{err:#}");
+    }
+
+    /// `--force` that fails to delete the copy is a failure, not a copy kept
+    /// on purpose: the user asked for it gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_undeploy_that_cannot_delete_the_copy_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let agents = ["test_agent".to_string()];
+        let run = |deploy: bool, force: bool| {
+            run_skill_deployment(&store, &["demo".to_string()], &agents, deploy, false, force)
+        };
+        run(true, false).unwrap();
+        fs::write(root.join("demo/notes.md"), "user edit").unwrap();
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = run(false, true);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = outcome.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("target path still exists"),
+            "{err:#}"
+        );
+        assert!(root.join("demo").is_dir());
+    }
+
+    /// #718: after an agent's skills directory moves, `skills deploy` counts
+    /// the pair recorded at the old path, redeploys it to the new one, and
+    /// reports the old copy instead of deleting it (it may hold edits).
+    #[test]
+    fn deploy_treats_stale_target_path_as_drifted_and_keeps_the_old_copy() {
+        let tmp = tempdir().unwrap();
+        let (store, old_root) = sync_mode_fixture(tmp.path(), "copy");
+        let deploy = |dry_run: bool| {
+            run_skill_deployment(
+                &store,
+                &["demo".to_string()],
+                &["test_agent".to_string()],
+                true,
+                dry_run,
+                false,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(deploy(false).changed_pairs, 1);
+        assert_eq!(deploy(false).changed_pairs, 0);
+        let old_target = old_root.join("demo");
+        fs::write(old_target.join("notes.md"), "user edit").unwrap();
+
+        let new_root = tmp.path().join("new-agent-skills");
+        fs::create_dir_all(&new_root).unwrap();
+        point_test_agent_at(&store, &new_root);
+
+        assert_eq!(deploy(true).changed_pairs, 1, "dry run sees the stale path");
+        assert!(!new_root.join("demo").exists(), "dry run writes nothing");
+
+        let audit_before = store.list_audit(None).unwrap().len();
+        let report = deploy(false);
+        assert!(report.ok);
+        assert_eq!(report.changed_pairs, 1);
+        assert_eq!(store.list_audit(None).unwrap().len(), audit_before + 1);
+        assert!(new_root.join("demo/SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(old_target.join("notes.md")).unwrap(),
+            "user edit",
+            "the old copy is left alone"
+        );
+        assert_eq!(report.preserved, vec![old_target.to_string_lossy().to_string()]);
+        let targets = store.get_all_targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(PathBuf::from(&targets[0].target_path), new_root.join("demo"));
+
+        assert_eq!(deploy(false).changed_pairs, 0, "nothing left to do");
+    }
+
+    /// A write that failed was only logged; the report judged by the record and
+    /// the folder an earlier deployment had left.
+    #[cfg(unix)]
+    #[test]
+    fn a_deploy_reports_the_write_that_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let deploy = || {
+            run_skill_deployment(
+                &store,
+                &["demo".to_string()],
+                &["test_agent".to_string()],
+                true,
+                false,
+                false,
+            )
+        };
+        deploy().unwrap();
+        fs::remove_dir_all(root.join("demo")).unwrap();
+        let library = store.get_skill_by_id("skill-demo").unwrap().unwrap().central_path;
+        fs::set_permissions(Path::new(&library).join("SKILL.md"), fs::Permissions::from_mode(0o000))
+            .unwrap();
+
+        let message = format!("{:#}", deploy().unwrap_err());
+
+        assert!(message.contains("Permission denied"), "{message}");
+        assert!(!root.join("demo").exists());
+    }
+
+    /// A deploy leaves an edited copy as it is, so it may still hold an old
+    /// version. The report names it, or "ok" would read as "up to date".
+    #[test]
+    fn a_deploy_names_the_edited_copy_it_left_alone() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let deploy = || {
+            run_skill_deployment(
+                &store,
+                &["demo".to_string()],
+                &["test_agent".to_string()],
+                true,
+                false,
+                false,
+            )
+            .unwrap()
+        };
+        assert!(deploy().preserved.is_empty());
+        fs::write(root.join("demo/notes.md"), "user edit").unwrap();
+
+        let report = deploy();
+
+        assert_eq!(report.changed_pairs, 0);
+        assert_eq!(report.preserved, [root.join("demo").to_string_lossy()]);
+        assert_eq!(fs::read_to_string(root.join("demo/notes.md")).unwrap(), "user edit");
+    }
+
+    /// A folder deleted by hand was still listed as deployed, and deploying it
+    /// again wrote the files but reported no change.
+    #[test]
+    fn a_hand_deleted_deployment_is_reported_missing_and_redeployed() {
+        for mode in ["copy", "symlink"] {
+            let tmp = tempdir().unwrap();
+            let (store, root) = sync_mode_fixture(tmp.path(), mode);
+            let deploy = || {
+                run_skill_deployment(
+                    &store,
+                    &["demo".to_string()],
+                    &["test_agent".to_string()],
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap()
+            };
+            let deployed_to = || {
+                let status = skill_status(&store, "demo").unwrap();
+                let agent = status.agents.iter().find(|a| a.key == "test_agent").unwrap();
+                assert_eq!(agent.deployed, !status.skill.deployed_to.is_empty());
+                status.skill.deployed_to
+            };
+            deploy();
+            assert_eq!(deployed_to(), ["test_agent"], "{mode}");
+
+            sync_engine::remove_target(&root.join("demo")).unwrap();
+            assert!(deployed_to().is_empty(), "{mode}");
+
+            assert_eq!(deploy().changed_pairs, 1, "{mode}");
+            assert!(root.join("demo/SKILL.md").is_file(), "{mode}");
+            assert_eq!(deployed_to(), ["test_agent"], "{mode}");
+        }
+    }
+
+    #[test]
+    fn preset_deploy_treats_stale_target_path_as_drifted() {
+        let tmp = tempdir().unwrap();
+        let (store, _old_root) = sync_mode_fixture(tmp.path(), "copy");
+        store
+            .insert_scenario(&ScenarioRecord {
+                id: "preset-dev".to_string(),
+                name: "Dev".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store.add_skill_to_scenario("preset-dev", "skill-demo").unwrap();
+        let deploy = |dry_run: bool| {
+            run_preset_deployment(&store, "Dev", &["test_agent".to_string()], true, dry_run, false)
+                .unwrap()
+        };
+        assert_eq!(deploy(false).changed_pairs, 1);
+        assert_eq!(deploy(false).changed_pairs, 0);
+
+        let new_root = tmp.path().join("new-agent-skills");
+        fs::create_dir_all(&new_root).unwrap();
+        point_test_agent_at(&store, &new_root);
+
+        assert_eq!(deploy(true).changed_pairs, 1);
+        assert_eq!(deploy(false).changed_pairs, 1);
+        assert!(new_root.join("demo/SKILL.md").is_file());
+        assert_eq!(deploy(false).changed_pairs, 0);
+    }
+
+    #[test]
+    fn note_reads_sets_clears_and_dry_runs() {
+        let tmp = tempdir().unwrap();
+        let (store, _) = sync_mode_fixture(tmp.path(), "symlink");
+
+        let read = run_note(&store, "demo", None, false).unwrap();
+        assert_eq!((read.note.as_str(), read.changed), ("", false));
+
+        let dry = run_note(&store, "demo", Some(" for PDFs "), true).unwrap();
+        assert_eq!((dry.note.as_str(), dry.changed, dry.dry_run), ("for PDFs", true, true));
+        assert_eq!(store.get_note_for_skill("skill-demo").unwrap(), None, "dry run saves nothing");
+
+        let set = run_note(&store, "demo", Some(" for PDFs "), false).unwrap();
+        assert_eq!((set.note.as_str(), set.changed), ("for PDFs", true));
+        assert_eq!(show_skill(&store, "demo").unwrap().note, "for PDFs");
+        assert!(!run_note(&store, "demo", Some("for PDFs"), false).unwrap().changed);
+
+        let multiline = run_note(&store, "demo", Some("one\r\ntwo\n"), true).unwrap();
+        assert_eq!(multiline.note, "one  two", "notes are one line");
+
+        let cleared = run_note(&store, "demo", Some(""), false).unwrap();
+        assert_eq!((cleared.note.as_str(), cleared.changed), ("", true));
+        assert_eq!(store.get_note_for_skill("skill-demo").unwrap(), None);
+    }
+
+    fn sync_mode_fixture(tmp: &Path, mode: &str) -> (SkillStore, PathBuf) {
+        let store = SkillStore::new(&tmp.join("skills.db")).unwrap();
+        let source = tmp.join("central/demo");
+        let target_root = tmp.join("agent-skills");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target_root).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: demo\ndescription: test skill\n---\n",
+        )
+        .unwrap();
+        point_test_agent_at(&store, &target_root);
+        store.set_setting("sync_mode", mode).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "skill-demo".to_string(),
+                name: "demo".to_string(),
+                description: Some("test skill".to_string()),
+                source_type: "local".to_string(),
+                source_ref: Some(source.to_string_lossy().to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: source.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        (store, target_root)
+    }
+
+    fn recorded_mode(store: &SkillStore) -> String {
+        let targets = store.get_all_targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        targets[0].mode.clone()
+    }
+
+    /// #654: a link deployed in Symlink mode is rewritten as a copy by the next
+    /// deploy after the setting changed to Copy, so the report counts it and
+    /// the audit log records it, dry run included.
+    #[cfg(unix)]
+    #[test]
+    fn deploy_counts_a_link_it_converts_after_switching_to_copy() {
+        let tmp = tempdir().unwrap();
+        let (store, target_root) = sync_mode_fixture(tmp.path(), "symlink");
+        let deploy = |dry_run: bool| {
+            run_skill_deployment(
+                &store,
+                &["demo".to_string()],
+                &["test_agent".to_string()],
+                true,
+                dry_run,
+                false,
+            )
+            .unwrap()
+        };
+        let target = target_root.join("demo");
+
+        assert_eq!(deploy(false).changed_pairs, 1);
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(recorded_mode(&store), "symlink");
+        assert_eq!(deploy(false).changed_pairs, 0, "same mode: nothing to do");
+
+        store.set_setting("sync_mode", "copy").unwrap();
+        assert_eq!(deploy(true).changed_pairs, 1, "dry run sees the conversion");
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+
+        let audit_before = store.list_audit(None).unwrap().len();
+        assert_eq!(deploy(false).changed_pairs, 1);
+        assert!(fs::symlink_metadata(&target).unwrap().is_dir());
+        assert_eq!(recorded_mode(&store), "copy");
+        assert_eq!(store.list_audit(None).unwrap().len(), audit_before + 1);
+
+        assert_eq!(deploy(false).changed_pairs, 0, "converted: nothing left to do");
+    }
+
+    /// #654: changing the setting converts the links deployed in the old mode
+    /// without another deploy, and leaves a recorded copy alone when switching
+    /// back to Symlink (a copy still serves Symlink mode, #153).
+    #[cfg(unix)]
+    #[test]
+    fn switching_sync_mode_converts_existing_links() {
+        let tmp = tempdir().unwrap();
+        let (store, target_root) = sync_mode_fixture(tmp.path(), "symlink");
+        run_skill_deployment(
+            &store,
+            &["demo".to_string()],
+            &["test_agent".to_string()],
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let target = target_root.join("demo");
+        assert_eq!(
+            scenario_service::resync_targets_to_sync_mode(&store).unwrap(),
+            0,
+            "nothing is off the current mode"
+        );
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+
+        store.set_setting("sync_mode", "copy").unwrap();
+        assert_eq!(scenario_service::resync_targets_to_sync_mode(&store).unwrap(), 1);
+        assert!(fs::symlink_metadata(&target).unwrap().is_dir());
+        assert!(target.join("SKILL.md").is_file());
+        assert_eq!(recorded_mode(&store), "copy");
+
+        store.set_setting("sync_mode", "symlink").unwrap();
+        assert_eq!(scenario_service::resync_targets_to_sync_mode(&store).unwrap(), 0);
+        assert!(fs::symlink_metadata(&target).unwrap().is_dir());
+    }
+
+    /// An agent pointed elsewhere keeps its records now. Changing the sync
+    /// mode converted its link at the old folder, a folder it no longer reads.
+    #[cfg(unix)]
+    #[test]
+    fn switching_sync_mode_leaves_a_moved_agents_old_link_alone() {
+        let tmp = tempdir().unwrap();
+        let (store, target_root) = sync_mode_fixture(tmp.path(), "symlink");
+        run_skill_deployment(
+            &store,
+            &["demo".to_string()],
+            &["test_agent".to_string()],
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let moved = tmp.path().join("moved");
+        fs::create_dir_all(&moved).unwrap();
+        point_test_agent_at(&store, &moved);
+
+        store.set_setting("sync_mode", "copy").unwrap();
+        assert_eq!(
+            scenario_service::resync_targets_to_sync_mode(&store).unwrap(),
+            0
+        );
+
+        let old = target_root.join("demo");
+        assert!(fs::symlink_metadata(&old).unwrap().file_type().is_symlink());
+        assert!(!moved.join("demo").exists());
+    }
+
     #[test]
     fn skill_and_preset_deployment_round_trip() {
         let tmp = tempdir().unwrap();
@@ -4077,6 +6257,7 @@ mod tests {
             skills_dir: target_root.to_string_lossy().to_string(),
             project_relative_skills_dir: None,
             category: ToolCategory::Coding,
+            icon: None,
         };
         tool_service::set_custom_tools(&store, &[test_agent.clone()]).unwrap();
         store.set_setting("sync_mode", "copy").unwrap();
@@ -4110,6 +6291,7 @@ mod tests {
             &["test_agent".to_string()],
             true,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(dry_run.changed_pairs, 1);
@@ -4121,6 +6303,7 @@ mod tests {
             &["demo".to_string()],
             &["test_agent".to_string()],
             true,
+            false,
             false,
         )
         .unwrap();
@@ -4141,6 +6324,7 @@ mod tests {
             &["test_agent".to_string()],
             false,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(dry_remove.changed_pairs, 1);
@@ -4152,6 +6336,7 @@ mod tests {
             &["test_agent".to_string()],
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(!target_root.join("demo").exists());
@@ -4161,6 +6346,7 @@ mod tests {
             &store,
             &["demo".to_string()],
             &["test_agent".to_string()],
+            false,
             false,
             false,
         )
@@ -4184,7 +6370,7 @@ mod tests {
             .unwrap();
 
         let deployed =
-            run_preset_deployment(&store, "Web Dev", &["test_agent".to_string()], true, false)
+            run_preset_deployment(&store, "Web Dev", &["test_agent".to_string()], true, false, false)
                 .unwrap();
         assert_eq!(deployed.changed_pairs, 1);
         let status = preset_status(&store, "Web Dev", &["test_agent".to_string()]).unwrap();
@@ -4209,7 +6395,7 @@ mod tests {
             .iter()
             .any(|agent| { agent.key == "test_agent" && agent.deployed && !agent.installed }));
 
-        run_preset_deployment(&store, "Web Dev", &[], false, false).unwrap();
+        run_preset_deployment(&store, "Web Dev", &[], false, false, false).unwrap();
         tool_service::set_custom_tools(&store, &[test_agent]).unwrap();
         let status = preset_status(&store, "Web Dev", &["test_agent".to_string()]).unwrap();
         assert_eq!(status.agents[0].status, "inactive");
@@ -4247,6 +6433,7 @@ mod tests {
             &["test_agent".to_string()],
             true,
             false,
+            false,
         )
         .unwrap_err();
         assert!(error.to_string().contains("deployment incomplete"));
@@ -4256,6 +6443,141 @@ mod tests {
         assert_eq!(audit.len(), audit_count + 1);
         assert_eq!(audit[0].action, "deploy");
         assert_eq!(audit[0].skill_id.as_deref(), Some("skill-demo"));
+    }
+
+    /// `skills update` promised a non-zero exit on failure but always exited 0,
+    /// and `--all` "failed" on every website skill it could never refresh.
+    #[test]
+    fn update_failures_fail_the_command_and_all_skips_what_cannot_refresh() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "site".to_string(),
+                name: "site".to_string(),
+                description: None,
+                source_type: "well-known".to_string(),
+                source_ref: Some("https://example.com".to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: tmp.path().join("central/site").to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "unknown".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        // Asked for by name: it cannot be refreshed, and the exit code says so.
+        let named = run_update(&store, Some("site"), false).unwrap();
+        assert!(named[0].error.is_some());
+        assert!(!named[0].skipped);
+        assert!(update_outcome(&named).is_err());
+
+        // `--all` means every skill that can be refreshed: passed over, no failure.
+        let all = run_update(&store, None, true).unwrap();
+        assert!(all[0].error.is_none());
+        assert!(all[0].skipped);
+        assert!(update_outcome(&all).is_ok());
+
+        // Through the command's own dispatch, so dropping the check there fails
+        // this test too.
+        let dispatch = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                std::iter::once("skills-manager-cli").chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Commands::Skills(args) = cli.command else {
+                unreachable!()
+            };
+            run_skills(args, &store, true)
+        };
+        assert!(dispatch(&["skills", "update", "site"]).is_err());
+        assert!(dispatch(&["skills", "update", "--all"]).is_ok());
+
+        // A held-back update is reported, not failed.
+        let held_back = UpdateReport {
+            update_status: "update_available".to_string(),
+            skill_id: "x".to_string(),
+            name: "x".to_string(),
+            source_type: "git".to_string(),
+            refreshed: false,
+            error: None,
+            skipped: false,
+            held_back_removals: vec!["library: notes.md".to_string()],
+            kept_copies: Vec::new(),
+        };
+        assert!(update_outcome(&[held_back]).is_ok());
+    }
+
+    #[test]
+    fn update_all_skips_terminal_sources_and_reports_the_state() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "gone".into(),
+                name: "gone".into(),
+                description: None,
+                source_type: "git".into(),
+                source_ref: Some("file:///missing".into()),
+                source_ref_resolved: None,
+                source_subpath: Some("skills/gone".into()),
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: tmp.path().join("gone").display().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".into(),
+                update_status: "source_gone".into(),
+                last_checked_at: Some(1),
+                last_check_error: None,
+            })
+            .unwrap();
+        let reports = run_update(&store, None, true).unwrap();
+        assert_eq!(reports.len(), 1);
+        let json = serde_json::to_value(&reports[0]).unwrap();
+        assert_eq!(json["update_status"], "source_gone");
+        assert_eq!(json["skipped"], true);
+        assert_eq!(json["refreshed"], false);
+        assert!(json["error"].is_null());
+        assert!(update_outcome(&reports).is_ok());
+        let check = run_check(&store, None, true, false).unwrap();
+        assert_eq!(check[0].update_status, "source_gone");
+    }
+
+    /// A dry run has to fail where the real run fails; it used to preview a
+    /// success for refs it could not resolve, and for an adopt `--git-url`
+    /// the real run refuses.
+    #[test]
+    fn dry_runs_refuse_what_the_real_run_refuses() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
+        let missing = vec!["no-such-skill".to_string()];
+        assert!(run_remove(&store, &missing, false, true).is_err());
+
+        let scan = tmp.path().join("agent-skills");
+        write_skill(&scan.join("one"), "one");
+        write_skill(&scan.join("two"), "two");
+        let err = run_adopt(
+            &store,
+            &[scan],
+            Some("https://github.com/owner/repo/tree/main/one"),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("exactly one adoptable skill"));
     }
 
     /// `skills check` on a local skill used to answer `skipped: true` with
@@ -4324,5 +6646,365 @@ mod tests {
             .unwrap()
             .remove(0);
         assert!(report.skipped);
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use app_lib::core::skill_store::SkillRecord;
+    use app_lib::core::tool_adapters::{CustomToolDef, ToolCategory};
+    use std::fs;
+    use tempfile::{tempdir, TempDir};
+
+    struct Fx {
+        tmp: TempDir,
+        store: SkillStore,
+        repo: PathBuf,
+    }
+
+    fn write_skill(dir: &Path, name: &str, body: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n{body}\n")).unwrap();
+    }
+
+    /// A store with a custom agent whose project directory is `.test/skills`,
+    /// one library skill `demo`, and one registered project.
+    fn fixture() -> Fx {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
+        tool_service::set_custom_tools(
+            &store,
+            &[CustomToolDef {
+                key: "test_agent".to_string(),
+                display_name: "Test Agent".to_string(),
+                skills_dir: tmp.path().join("agent-skills").to_string_lossy().to_string(),
+                project_relative_skills_dir: Some(".test/skills".to_string()),
+                category: ToolCategory::Coding,
+                icon: None,
+            }],
+        )
+        .unwrap();
+        let central = tmp.path().join("central/demo");
+        write_skill(&central, "demo", "# Demo");
+        store
+            .insert_skill(&SkillRecord {
+                id: "skill-demo".to_string(),
+                name: "demo".to_string(),
+                description: None,
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: central.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        project_cmd::add_project_internal(&store, repo.to_string_lossy().to_string()).unwrap();
+        let repo = dunce::canonicalize(&repo).unwrap();
+        Fx { tmp, store, repo }
+    }
+
+    fn repo_ref(fx: &Fx) -> String {
+        fx.repo.to_string_lossy().to_string()
+    }
+
+    fn envelope_code(err: &anyhow::Error) -> String {
+        error_envelope(err)["code"].as_str().unwrap().to_string()
+    }
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("skills-manager-cli").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn parses_project_commands() {
+        assert!(parse(&["projects", "deploy", ".", "demo", "--agent", "codex", "--dry-run"]).is_ok());
+        assert!(parse(&["projects", "deploy", ".", "--preset", "Web", "--to", "codex"]).is_ok());
+        assert!(parse(&["projects", "deploy", ".", "demo"]).is_err(), "--agent is required");
+        assert!(parse(&["projects", "deploy", ".", "--agent", "codex"]).is_err(), "skills or --preset");
+        assert!(
+            parse(&["projects", "deploy", ".", "demo", "--preset", "Web", "--agent", "codex"]).is_err(),
+            "skills and --preset are exclusive"
+        );
+        assert!(parse(&["projects", "undeploy", ".", "demo"]).is_ok(), "--agent is optional");
+        assert!(parse(&["projects", "undeploy", ".", "demo", "--force", "--from", "codex"]).is_ok());
+        assert!(parse(&["projects", "import", ".", "mine"]).is_err(), "--agent is required");
+        assert!(parse(&["--json", "projects", "show", ".", "--agent", "codex"]).is_ok());
+    }
+
+    /// `--skills-root` opens another database, which has no projects.
+    #[test]
+    fn projects_commands_refuse_skills_root() {
+        let cli = parse(&["--skills-root", "/tmp/elsewhere", "projects", "list"]).unwrap();
+        let err = reject_skills_root_for_projects(&cli).unwrap_err();
+        assert!(err.to_string().contains("--skills-root"));
+        let other = parse(&["--skills-root", "/tmp/elsewhere", "skills", "list"]).unwrap();
+        assert!(reject_skills_root_for_projects(&other).is_ok());
+        let plain = parse(&["projects", "list"]).unwrap();
+        assert!(reject_skills_root_for_projects(&plain).is_ok());
+    }
+
+    #[test]
+    fn resolve_project_accepts_any_spelling_and_explains_an_unregistered_dir() {
+        let fx = fixture();
+        let id = fx.store.get_all_projects().unwrap()[0].id.clone();
+        for spelling in [repo_ref(&fx), format!("{}/", repo_ref(&fx)), id.clone(), "repo".to_string()] {
+            assert_eq!(resolve_project(&fx.store, &spelling).unwrap().id, id, "{spelling}");
+        }
+        let other = fx.tmp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let err = resolve_project(&fx.store, &other.to_string_lossy()).unwrap_err();
+        assert!(err.to_string().contains("projects add"), "{err}");
+        let err = resolve_project(&fx.store, "nope").unwrap_err();
+        assert!(err.to_string().contains("projects list"), "{err}");
+    }
+
+    #[test]
+    fn project_dry_runs_write_nothing() {
+        let fx = fixture();
+        let repo = repo_ref(&fx);
+        let target = fx.repo.join(".test/skills/demo");
+
+        // add --dry-run: no row, no directories.
+        let fresh = fx.tmp.path().join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        let report = add_project(&fx.store, &fresh, true).unwrap();
+        assert!(report.project_id.is_none());
+        assert_eq!(report.created_dirs.len(), 2);
+        assert!(!fresh.join(".claude").exists());
+        assert_eq!(fx.store.get_all_projects().unwrap().len(), 1);
+
+        // deploy --dry-run: reported, not written.
+        let report = deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], true).unwrap();
+        assert_eq!(report.targets[0].result, "would_create");
+        assert!(fs::symlink_metadata(&target).is_err());
+        assert!(fx.store.list_audit(None).unwrap().is_empty());
+
+        // a real deploy, so there is something to undeploy.
+        let report = deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
+        assert_eq!(report.targets[0].result, "created");
+        assert!(target.join("SKILL.md").is_file());
+        let audits = fx.store.list_audit(None).unwrap().len();
+
+        // undeploy --dry-run: reported, not removed.
+        let report = undeploy_from_project(&fx.store, &repo, &["demo".into()], None, &[], false, false, true).unwrap();
+        assert_eq!(report.targets[0].result, "would_remove");
+        assert!(target.join("SKILL.md").is_file());
+        assert_eq!(fx.store.list_audit(None).unwrap().len(), audits);
+
+        // import --dry-run of a project-only skill: no library row.
+        write_skill(&fx.repo.join(".test/skills/mine"), "mine", "# Mine");
+        let report = import_from_project(&fx.store, &repo, "mine", "test_agent", false, true).unwrap();
+        assert_eq!(report.result.action, project_cmd::ProjectImportAction::Create);
+        assert_eq!(fx.store.get_all_skills().unwrap().len(), 1);
+
+        // remove --dry-run: still registered.
+        let mut cli = parse(&["projects", "remove", &repo, "--dry-run"]).unwrap();
+        let Commands::Projects(args) = std::mem::replace(&mut cli.command, Commands::Repo(RepoArgs { command: RepoCommand::Status })) else {
+            unreachable!()
+        };
+        run_projects(args, &fx.store, true).unwrap();
+        assert_eq!(fx.store.get_all_projects().unwrap().len(), 1);
+    }
+
+    /// Something else sits where the skill would go: the dry run must refuse
+    /// with the machine-readable conflict, exactly as the real run would.
+    #[test]
+    fn deploy_refuses_a_foreign_directory_in_dry_run_and_real_run() {
+        let fx = fixture();
+        let squatter = fx.repo.join(".test/skills/demo");
+        fs::create_dir_all(&squatter).unwrap();
+        fs::write(squatter.join("notes.txt"), "not a skill").unwrap();
+
+        for dry_run in [true, false] {
+            let err = deploy_to_project(&fx.store, &repo_ref(&fx), &["demo".into()], None, &["test_agent".into()], dry_run).unwrap_err();
+            assert_eq!(envelope_code(&err), "TARGET_CONFLICT", "dry_run={dry_run}: {err:#}");
+        }
+        assert_eq!(fs::read_to_string(squatter.join("notes.txt")).unwrap(), "not a skill");
+    }
+
+    #[test]
+    fn undeploy_refuses_an_edited_copy_in_dry_run_and_removes_it_with_force() {
+        let fx = fixture();
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+        let repo = repo_ref(&fx);
+        deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
+        let copy = fx.repo.join(".test/skills/demo");
+        fs::write(copy.join("SKILL.md"), "---\nname: demo\n---\n# Edited\n").unwrap();
+
+        for dry_run in [true, false] {
+            let err = undeploy_from_project(&fx.store, &repo, &["demo".into()], None, &[], false, false, dry_run).unwrap_err();
+            assert_eq!(envelope_code(&err), "TARGET_CONFLICT", "dry_run={dry_run}");
+            assert!(copy.join("SKILL.md").is_file());
+        }
+        let report = undeploy_from_project(&fx.store, &repo, &["demo".into()], None, &[], true, false, false).unwrap();
+        assert_eq!(report.targets[0].result, "removed");
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn a_project_undeploy_from_a_shared_folder_needs_shared() {
+        let fx = fixture();
+        let mut agents = tool_service::get_custom_tools(&fx.store);
+        agents.push(CustomToolDef { key: "neighbour".to_string(), ..agents[0].clone() });
+        agents.push(CustomToolDef {
+            key: "no_project_folder".to_string(),
+            project_relative_skills_dir: Some(String::new()),
+            ..agents[0].clone()
+        });
+        tool_service::set_custom_tools(&fx.store, &agents).unwrap();
+        let repo = repo_ref(&fx);
+        let copy = fx.repo.join(".test/skills/demo");
+        let undeploy = |agents: &[&str], shared: bool, dry_run: bool| {
+            let agents: Vec<String> = agents.iter().map(|key| key.to_string()).collect();
+            undeploy_from_project(&fx.store, &repo, &["demo".into()], None, &agents, false, shared, dry_run)
+        };
+        let deploy = || {
+            deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
+        };
+
+        deploy();
+        for dry_run in [true, false] {
+            let err = undeploy(&["test_agent"], false, dry_run).unwrap_err();
+            assert_eq!(envelope_code(&err), "TARGET_CONFLICT");
+            assert!(format!("{err:#}").contains("is also read by neighbour. Use --shared"), "{err:#}");
+            assert!(fs::symlink_metadata(&copy).is_ok());
+        }
+        for (agents, shared) in [
+            (&["test_agent"][..], true),
+            (&["test_agent", "neighbour"][..], false),
+            (&[][..], false),
+        ] {
+            deploy();
+            undeploy(agents, shared, false).unwrap();
+            assert!(fs::symlink_metadata(&copy).is_err());
+        }
+
+        // Nobody reads a disabled copy.
+        deploy();
+        let disabled = fx.repo.join(".test/skills-disabled");
+        fs::create_dir_all(&disabled).unwrap();
+        fs::rename(&copy, disabled.join("demo")).unwrap();
+        undeploy(&["test_agent"], false, false).unwrap();
+        assert!(fs::symlink_metadata(disabled.join("demo")).is_err());
+
+        // Unless that folder is a link to one somebody reads.
+        #[cfg(unix)]
+        {
+            let mut agents = tool_service::get_custom_tools(&fx.store);
+            agents.push(CustomToolDef {
+                key: "other".to_string(),
+                project_relative_skills_dir: Some(".other/skills".to_string()),
+                ..agents[0].clone()
+            });
+            tool_service::set_custom_tools(&fx.store, &agents).unwrap();
+            deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["other".into()], false).unwrap();
+            fs::remove_dir(&disabled).unwrap();
+            std::os::unix::fs::symlink(fx.repo.join(".other/skills"), &disabled).unwrap();
+            let err = undeploy(&["test_agent"], false, false).unwrap_err();
+            assert!(format!("{err:#}").contains("is also read by other"), "{err:#}");
+            assert!(fs::symlink_metadata(fx.repo.join(".other/skills/demo")).is_ok());
+        }
+    }
+
+    /// Codex has its own project folder and reads `.agents/skills` as well.
+    #[test]
+    fn a_project_folder_another_agent_also_scans_is_shared() {
+        let fx = fixture();
+        let mut agents = tool_service::get_custom_tools(&fx.store);
+        agents[0].project_relative_skills_dir = Some(".agents/skills".to_string());
+        tool_service::set_custom_tools(&fx.store, &agents).unwrap();
+        // With a path of its own it counts as installed on any machine.
+        let codex = fx.tmp.path().join("codex-skills").to_string_lossy().to_string();
+        tool_service::set_custom_tool_paths(&fx.store, &[("codex".to_string(), codex)].into()).unwrap();
+        let repo = repo_ref(&fx);
+        deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
+
+        let err = undeploy_from_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false, false, false).unwrap_err();
+
+        let conflicts = error_envelope(&err)["details"]["conflicts"].clone();
+        assert!(conflicts[0]["reason"].as_str().unwrap().contains("codex"), "{conflicts}");
+    }
+
+    /// Repositories link one agent's skills folder to another's.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_folder_linked_to_another_agents_is_shared() {
+        let fx = fixture();
+        let mut agents = tool_service::get_custom_tools(&fx.store);
+        agents.push(CustomToolDef {
+            key: "neighbour".to_string(),
+            project_relative_skills_dir: Some(".neighbour/skills".to_string()),
+            ..agents[0].clone()
+        });
+        tool_service::set_custom_tools(&fx.store, &agents).unwrap();
+        let repo = repo_ref(&fx);
+        deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
+        fs::create_dir_all(fx.repo.join(".neighbour")).unwrap();
+        std::os::unix::fs::symlink(fx.repo.join(".test/skills"), fx.repo.join(".neighbour/skills")).unwrap();
+
+        let err = undeploy_from_project(&fx.store, &repo, &["demo".into()], None, &["neighbour".into()], false, false, false).unwrap_err();
+
+        assert!(format!("{err:#}").contains("is also read by test_agent"));
+        assert!(fs::symlink_metadata(fx.repo.join(".test/skills/demo")).is_ok());
+    }
+
+    /// The dry run of an import that would overwrite a differing library copy
+    /// refuses it the way the real run does.
+    #[test]
+    fn import_dry_run_refuses_an_overwrite_without_force() {
+        let fx = fixture();
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+        let repo = repo_ref(&fx);
+        deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
+        fs::write(fx.repo.join(".test/skills/demo/SKILL.md"), "---\nname: demo\n---\n# Better\n").unwrap();
+
+        let err = import_from_project(&fx.store, &repo, "demo", "test_agent", false, true).unwrap_err();
+        assert_eq!(envelope_code(&err), "TARGET_CONFLICT");
+        let ok = import_from_project(&fx.store, &repo, "demo", "test_agent", true, true).unwrap();
+        assert_eq!(ok.result.action, project_cmd::ProjectImportAction::Overwrite);
+    }
+
+    /// Review finding 1: the CLI must delete the copy it planned and checked
+    /// (the disabled one), never the unrelated files in the enabled slot, and
+    /// report that path.
+    #[test]
+    fn undeploy_removes_the_planned_copy_not_the_enabled_slot() {
+        let fx = fixture();
+        let disabled = fx.repo.join(".test/skills-disabled/demo");
+        fs::create_dir_all(&disabled).unwrap();
+        fs::copy(fx.tmp.path().join("central/demo/SKILL.md"), disabled.join("SKILL.md")).unwrap();
+        let junk = fx.repo.join(".test/skills/demo");
+        fs::create_dir_all(&junk).unwrap();
+        fs::write(junk.join("notes.txt"), "mine").unwrap();
+
+        let report = undeploy_from_project(&fx.store, &repo_ref(&fx), &["demo".into()], None, &[], false, false, false).unwrap();
+        assert_eq!(report.targets.len(), 1);
+        assert_eq!(PathBuf::from(&report.targets[0].path), disabled);
+        assert!(!disabled.exists(), "the planned copy is removed");
+        assert_eq!(fs::read_to_string(junk.join("notes.txt")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn deploy_is_idempotent_and_reports_already_deployed() {
+        let fx = fixture();
+        let repo = repo_ref(&fx);
+        deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
+        let again = deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
+        assert_eq!(again.targets[0].result, "already_deployed");
+        assert_eq!(again.changed_pairs, 0);
     }
 }

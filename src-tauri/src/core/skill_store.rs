@@ -1401,6 +1401,55 @@ impl SkillStore {
         Ok(map)
     }
 
+    // ── Skill notes: the user's own, kept only in this database (never in
+    // SKILL.md or the Git backup), so upstream updates cannot touch them ──
+
+    pub fn get_notes_map(&self) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT skill_id, note FROM skill_notes")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (skill_id, note) = row?;
+            map.insert(skill_id, note);
+        }
+        Ok(map)
+    }
+
+    pub fn get_note_for_skill(&self, skill_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT note FROM skill_notes WHERE skill_id = ?1")?;
+        let mut rows = stmt.query_map(params![skill_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Notes are one line: line breaks become spaces, ends are trimmed. The
+    /// CLI reports the same value it saves.
+    pub fn normalize_note(note: &str) -> String {
+        note.replace(['\r', '\n'], " ").trim().to_string()
+    }
+
+    pub fn set_note_for_skill(&self, skill_id: &str, note: &str) -> Result<()> {
+        let note = Self::normalize_note(note);
+        let note = note.as_str();
+        let conn = self.conn.lock().unwrap();
+        if note.is_empty() {
+            conn.execute(
+                "DELETE FROM skill_notes WHERE skill_id = ?1",
+                params![skill_id],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO skill_notes (skill_id, note) VALUES (?1, ?2) \
+                 ON CONFLICT(skill_id) DO UPDATE SET note = excluded.note",
+                params![skill_id, note],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Globally rename a tag across every skill that carries it. Returns the
     /// ids of the affected skills so the caller can refresh their metadata.
     /// If a skill already has `new`, the rows are merged (no duplicate) thanks
@@ -1979,6 +2028,70 @@ mod scenario_membership_tests {
             .get_enabled_tools_for_scenario_skill("ghost-s", "k1")
             .unwrap()
             .is_empty());
+    }
+
+    /// `ensure_scenario_skill_tool_defaults` seeds the per-preset *intent*
+    /// flag only: `skill_targets`, the actual deployment table, must stay
+    /// untouched and independent of the flag. The toggle UI used to read the
+    /// flag as "synced", reporting preset membership edits as green
+    /// checks (#384).
+    #[test]
+    fn tool_defaults_seed_enabled_flags_without_deployments() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+
+        store
+            .insert_scenario(&ScenarioRecord {
+                id: "s1".to_string(),
+                name: "S1".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store.upsert_skill(&sample_skill("k1")).unwrap();
+        store.add_skill_to_scenario("s1", "k1").unwrap();
+
+        store
+            .ensure_scenario_skill_tool_defaults(
+                "s1",
+                "k1",
+                &["ToolA".to_string(), "ToolB".to_string()],
+            )
+            .unwrap();
+
+        let toggles = store.get_scenario_skill_tool_toggles("s1", "k1").unwrap();
+        assert_eq!(toggles.len(), 2);
+        assert!(toggles.iter().all(|toggle| toggle.enabled));
+        // Membership is a DB edit only: no `skill_targets` deployment rows.
+        assert!(store.get_targets_for_skill("k1").unwrap().is_empty());
+
+        // The deployment fact lives in `skill_targets` and stays independent
+        // from the flag: one tool deployed, the other merely enabled.
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t1".to_string(),
+                skill_id: "k1".to_string(),
+                tool: "ToolA".to_string(),
+                target_path: "/tmp/agent/ToolA/k1".to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .get_targets_for_skill("k1")
+                .unwrap()
+                .into_iter()
+                .map(|target| target.tool)
+                .collect::<Vec<_>>(),
+            vec!["ToolA".to_string()]
+        );
     }
 }
 

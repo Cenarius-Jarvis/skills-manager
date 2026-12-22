@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 
 /// Current schema version. Bump this when adding a new migration.
-const LATEST_VERSION: u32 = 15;
+const LATEST_VERSION: u32 = 16;
 
 /// Run all pending migrations on the database.
 ///
@@ -62,6 +62,7 @@ fn migrate_step(conn: &Connection, from_version: u32) -> Result<()> {
         12 => migrate_v12_to_v13(conn),
         13 => migrate_v13_to_v14(conn),
         14 => migrate_v14_to_v15(conn),
+        15 => migrate_v15_to_v16(conn),
         _ => bail!("unknown migration version: {from_version}"),
     }
 }
@@ -344,7 +345,7 @@ fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v9 → v10: multi-device management (the "Devices" feature).
+/// v9 → v10: multi-device management (the "Devices" feature) and user skill notes.
 ///
 /// Three tables project the device control channel (a dedicated Git remote +
 /// branch, see docs/devices.md) so the UI is instant and works offline. The
@@ -352,6 +353,10 @@ fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
 /// channel files, exactly like `pending_conflicts` is rebuilt from commit
 /// trailers. Nothing here is authoritative — a stale or wiped database is
 /// repaired by the next `devices_refresh_channel`, never by the user.
+///
+/// `skill_notes` stores the user's own notes on skills (kept only in this
+/// database, never in SKILL.md or the Git backup; no foreign key on purpose so
+/// restoring an older snapshot or reindexing keeps notes).
 ///
 /// This step also recreates the v9 stamps table when it is missing: interim
 /// unreleased builds of the devices feature stamped their databases v9 with
@@ -367,6 +372,11 @@ fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
             skill_id TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE,
             stamp TEXT NOT NULL,
             content_hash TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS skill_notes (
+            skill_id TEXT PRIMARY KEY,
+            note TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -414,68 +424,6 @@ fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Independent Git library sources and their last verified snapshots.
-/// Deleting a source only deletes its configuration/cache, never remote data.
-fn migrate_v10_to_v11(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS repository_sources (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            device_id TEXT,
-            encrypted_url TEXT NOT NULL,
-            branch TEXT NOT NULL,
-            skills_root TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS repository_source_snapshots (
-            source_id TEXT PRIMARY KEY REFERENCES repository_sources(id) ON DELETE CASCADE,
-            head_commit TEXT NOT NULL,
-            fetched_at INTEGER NOT NULL,
-            observed_at INTEGER NOT NULL,
-            skills_json TEXT NOT NULL
-        );
-        ",
-    )?;
-    Ok(())
-}
-
-/// v11 → v12: Device trust ledger (paired public keys, verified message
-/// bindings/inbox, replay claims). Tables are created via the shared
-/// `initialize_trust_store` so the app and any CLI executor agree on the
-/// exact schema. Creating the tables does not pair any device.
-fn migrate_v11_to_v12(conn: &Connection) -> Result<()> {
-    super::device_pairing::initialize_trust_store(conn)
-}
-
-/// v12 → v13: the signed-receipt outbox and the execution ledger. Created
-/// via the shared initializer so the app, the CLI executor and the tests
-/// agree on the exact schema.
-fn migrate_v12_to_v13(conn: &Connection) -> Result<()> {
-    super::device_signed_executor::initialize_receipt_outbox(conn)
-}
-
-/// v13 → v14: durable records for in-flight signed updates. Each row pins
-/// the staging/backup locations and the phase of one update attempt, so a
-/// restart can tell exactly what a leftover directory belongs to.
-fn migrate_v13_to_v14(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS update_operations_v1 (
-            operation_id TEXT NOT NULL PRIMARY KEY,
-            device_id TEXT NOT NULL,
-            skill_name TEXT NOT NULL,
-            library_path TEXT NOT NULL,
-            staging_path TEXT NOT NULL,
-            backup_path TEXT NOT NULL,
-            old_hash TEXT NOT NULL,
-            new_hash TEXT NOT NULL,
-            phase TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
-        );"
-    )?;
-    Ok(())
-}
-
 /// v14 → v15: per-target progress for one update operation. Written before
 /// a target is touched and advanced afterwards, so a restart can report
 /// exactly which agents were refreshed and which were not.
@@ -495,6 +443,63 @@ fn migrate_v14_to_v15(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v15 → v16: reconcile upstream v1.47.0 (`skill_notes` added at v10) with
+/// the secondary-development schema (`devices`..`update_targets_v1` at v10..v15).
+/// An upstream v10 database skipped our v9→v10 device tables, and a secondary-dev
+/// v15 database skipped `skill_notes`. `IF NOT EXISTS` makes every statement a
+/// no-op where the table already exists.
+fn migrate_v15_to_v16(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS skill_notes (
+            skill_id TEXT PRIMARY KEY,
+            note TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS devices (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            platform TEXT,
+            created_at INTEGER NOT NULL,
+            last_seen_at INTEGER,
+            last_state_commit TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS device_skill_records (
+            device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            agent_key TEXT NOT NULL,
+            skill_name TEXT NOT NULL,
+            content_hash TEXT,
+            deployed_at INTEGER,
+            reported_commit TEXT,
+            PRIMARY KEY (device_id, agent_key, skill_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS device_instructions (
+            id TEXT PRIMARY KEY,
+            device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+            action TEXT NOT NULL,
+            skill_url TEXT,
+            skill_branch TEXT,
+            skill_subpath TEXT,
+            skill_name TEXT,
+            agent_key TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER,
+            created_by TEXT,
+            instruction_commit TEXT,
+            receipt_commit TEXT,
+            state TEXT NOT NULL DEFAULT 'pending',
+            receipt_status TEXT,
+            receipt_reason TEXT,
+            receipt_detail TEXT,
+            receipt_at INTEGER,
+            executor_version TEXT
+        );
+        ",
+    )?;
+    Ok(())
+}
 // ── Helpers ──
 
 fn add_column_if_missing(
@@ -681,6 +686,7 @@ mod tests {
         assert!(tables.contains(&"scenarios".to_string()));
         assert!(tables.contains(&"projects".to_string()));
         assert!(tables.contains(&"skill_tags".to_string()));
+        assert!(tables.contains(&"skill_notes".to_string()));
         assert!(tables.contains(&"scenario_skill_tools".to_string()));
         assert!(tables.contains(&"audit_log".to_string()));
         assert!(tables.contains(&"devices".to_string()));
@@ -794,6 +800,51 @@ mod tests {
             .unwrap();
         assert_eq!(skills, 0, "skill records must cascade with their device");
         assert_eq!(instructions, 0, "instructions must cascade with their device");
+    }
+
+    #[test]
+    fn test_v9_database_upgrades_with_skill_notes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+
+        // Build a v9 database: everything except the new skill_notes table.
+        run_migrations(&conn).unwrap();
+        conn.execute("DROP TABLE skill_notes", []).unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+
+        conn.execute(
+            "INSERT INTO skills (id, name, source_type, central_path) VALUES ('s1','one','local','/one')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, LATEST_VERSION);
+
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_notes'",
+                [],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        assert!(exists, "v9 → v10 must create skill_notes");
+
+        // A note outlives its skill row: a restore or reindex can drop the
+        // row and bring the same id back.
+        conn.execute(
+            "INSERT INTO skill_notes (skill_id, note) VALUES ('s1','hello')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM skills WHERE id='s1'", []).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM skill_notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1, "note must survive its skill row");
     }
 
     #[test]
@@ -1011,5 +1062,60 @@ mod tests {
                 .unwrap();
             assert_eq!(exists, 1, "table {table} should exist after migration");
         }
+    }
+
+    #[test]
+    fn migrate_v16_reconciles_upstream_v10_and_dev_v15() {
+        // Path 1: upstream v1.47.0 database at v10 (has skill_notes, lacks devices).
+        let upstream = Connection::open_in_memory().unwrap();
+        upstream
+            .execute_batch(
+                "CREATE TABLE skill_notes (skill_id TEXT PRIMARY KEY, note TEXT NOT NULL);
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        run_migrations(&upstream).unwrap();
+        let version: u32 = upstream
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, LATEST_VERSION);
+        for table in [
+            "skill_notes",
+            "devices",
+            "device_skill_records",
+            "device_instructions",
+            "repository_sources",
+            "update_targets_v1",
+        ] {
+            let exists: i64 = upstream
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    rusqlite::params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "upstream v10 upgrade must have {table}");
+        }
+
+        // Path 2: secondary-dev database at v15 (has devices, lacks skill_notes).
+        let dev = Connection::open_in_memory().unwrap();
+        dev.execute_batch(
+            "CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT, created_at INTEGER NOT NULL, last_seen_at INTEGER, last_state_commit TEXT);
+             PRAGMA user_version = 15;",
+        )
+        .unwrap();
+        run_migrations(&dev).unwrap();
+        let version: u32 = dev
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, LATEST_VERSION);
+        let has_notes: i64 = dev
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'skill_notes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_notes, 1, "dev v15 upgrade must gain skill_notes");
     }
 }

@@ -5,6 +5,7 @@ pub mod device_skill_mirror;
 pub mod device_worker;
 pub mod git_backup;
 pub mod layers;
+pub mod new_repo_skills;
 pub mod projects;
 pub mod repository_sources;
 pub mod scan;

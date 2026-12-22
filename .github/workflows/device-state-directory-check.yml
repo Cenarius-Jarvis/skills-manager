@@ -1,7 +1,7 @@
 name: Device state and signed receipts
 on:
   push:
-    branches: [codex/signed-device-status, codex/device-skill-workspaces]
+    branches: [codex/signed-device-status, codex/device-skill-workspaces, dev/merge-v1.47.0]
     paths:
       - 'src-tauri/**'
       - 'src/views/Devices.tsx'
@@ -69,7 +69,7 @@ jobs:
       - run: node scripts/check-i18n.mjs
 
   packages:
-    if: github.ref == 'refs/heads/codex/device-skill-workspaces'
+    if: github.ref == 'refs/heads/codex/device-skill-workspaces' || github.ref == 'refs/heads/dev/merge-v1.47.0'
     needs: [test, frontend]
     strategy:
       fail-fast: false

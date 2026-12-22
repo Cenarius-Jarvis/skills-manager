@@ -17,10 +17,8 @@
     "name": "Skills Manager"
   },
   "sidebar": {
-    "dashboard": "Panel",
     "mySkills": "Biblioteca",
     "globalWorkspace": "Espacio de trabajo global",
-    "lobsterAgents": "Agentes Lobster",
     "installSkills": "Instalar skills",
     "backup": "Copia de seguridad",
     "presets": "Presets",
@@ -41,7 +39,7 @@
       },
       "presets": {
         "title": "Presets",
-        "description": "Agrupa skills en presets con nombre. En cualquier espacio de trabajo, haz clic en una píldora de preset para activar o desactivar al instante todos sus skills para el alcance actual de agentes. Los presets activos muestran ✓; los parcialmente instalados muestran un conteo. Aplicar un preset es una copia única, no una sincronización continua."
+        "description": "Agrupa skills en presets con nombre. En cualquier espacio de trabajo, haz clic en una píldora de preset para añadir los skills que faltan en el alcance actual de agentes, o en la × de al lado para quitarlos. Los presets activos muestran ✓; los parcialmente instalados muestran un conteo. Aplicar un preset es una copia única, no una sincronización continua."
       },
       "install": {
         "title": "Instalar skills",
@@ -82,18 +80,6 @@
       "open": "abrir",
       "toggle": "alternar"
     }
-  },
-  "dashboard": {
-    "greeting": "¡Hola!",
-    "summary": "{{skills}} skills en la Biblioteca · {{agents}} agentes conectados · {{projects}} proyectos",
-    "librarySkills": "Skills de la Biblioteca",
-    "syncCoverage": "Cobertura de sincronización",
-    "connectedAgents": "Agentes conectados",
-    "synced": "Sincronizado",
-    "notSynced": "No sincronizado",
-    "scanImport": "Escanear e importar skills locales",
-    "installNew": "Instalar nuevos skills",
-    "recentActivity": "Actividad reciente"
   },
   "agentControl": {
     "title": "Deja que tus agentes gestionen los skills",
@@ -316,16 +302,15 @@
     "restore": "Conectar y restaurar",
     "restoring": "Restaurando…",
     "restoreSuccess": "Copia restaurada: tus skills están listos.",
-    "hint": "Puedes conectar o restaurar una copia en cualquier momento desde la página Copia de seguridad en la barra lateral."
+    "hint": "Puedes conectar o restaurar una copia en cualquier momento desde la página Copia de seguridad, en Ajustes."
   },
   "mySkills": {
     "addFirst": "Haz clic en \"Instalar skills\" para agregar skills a la biblioteca central",
+    "scanImport": "Escanear e importar skills locales",
+    "installNew": "Instalar nuevos skills",
     "agentCount": "{{count}} agentes",
-    "agentToggleDisabled": "{{agent}} deshabilitado",
     "agentToggleDisabledGlobally": "Deshabilitado en Ajustes",
-    "agentToggleEnabled": "{{agent}} habilitado",
     "agentToggleNotInstalled": "No instalado",
-    "agentTogglesTitle": "Espacio de trabajo global",
     "agentUnavailableCount": "{{count}} no disponibles",
     "allStatus": "Todos los estados",
     "applied": "Aplicado",
@@ -373,13 +358,11 @@
     "batchUpdated": "{{count}} skills actualizados",
     "cancelSelect": "Cancelar selección",
     "clearFilters": "Borrar filtros",
-    "collapseAgentToggles": "Contraer",
     "compactEnabledCount": "{{count}} habilitados",
     "confirmSyncMessage": "Sincronizar \"{{name}}\" con estos {{count}} agentes.",
     "confirmSyncTitle": "Confirmar alcance de sincronización",
     "confirmUnsyncMessage": "Quitar \"{{name}}\" de estos {{count}} agentes sincronizados.",
     "confirmUnsyncTitle": "Confirmar alcance de eliminación de sincronización",
-    "currentPresetFallback": "Preset actual",
     "defaultLocationMissing": "Falta la ubicación predeterminada",
     "delete": "Eliminar skill",
     "deleteConfirm": "¿Eliminar el skill \"{{name}}\" permanentemente? Esto elimina sus archivos de la biblioteca central, enlaces de preset y destinos sincronizados en agentes.",
@@ -399,7 +382,6 @@
     "enableForPreset": "Habilitar para el preset actual",
     "enabledButton": "Habilitado",
     "enabledInPreset": "Agregado al preset actual",
-    "expandAgentToggles": "Expandir",
     "filters": {
       "all": "Todos",
       "available": "Disponibles",
@@ -478,8 +460,6 @@
       "local": "Local",
       "skillssh": "skills.sh"
     },
-    "sourceRef": "Origen",
-    "sourceResolved": "Origen resuelto",
     "sourceRevision": "Revisión",
     "sourceSubpath": "Subruta",
     "sourceType": "Tipo de origen",
@@ -492,6 +472,7 @@
     "syncNothingToDo": "Este skill ya cubre todos los agentes instalados",
     "syncSummary": "{{synced}} / {{total}} sincronizados",
     "synced": "Sincronizado",
+    "notePlaceholder": "Añadir nota…",
     "tags": {
       "addTag": "Agregar etiqueta...",
       "allTags": "Todas las etiquetas",
@@ -860,7 +841,6 @@
     "proxyUrlSaved": "Configuración del proxy guardada",
     "refresh": "Actualizar",
     "removeCustomAgent": "Eliminar agente personalizado",
-    "removeCustomAgentConfirm": "¿Eliminar el agente personalizado \"{{name}}\"? Los skills sincronizados se desvincularán.",
     "repoPath": "Ruta de la biblioteca central",
     "repoPathCustomHint": "Usando una ruta personalizada de la biblioteca central",
     "repoPathPendingHint": "Reinicia la aplicación para mover la biblioteca a {{path}}. Hasta entonces, esta sesión sigue usando la ubicación actual.",
@@ -943,7 +923,6 @@
     "collapse": "Contraer"
   },
   "addFromLibrary": {
-    "add": "Añadir",
     "changeTarget": "Cambiar destino",
     "clearTargets": "Limpiar",
     "ctaEmpty": "Elige skills para añadir a {{agent}}",
@@ -957,7 +936,6 @@
     "errors": {
       "noTarget": "Selecciona al menos un agente de destino"
     },
-    "installedShort": "Añadida",
     "noTargetSelected": "sin destino",
     "projectsSummary": "{{installed}} / {{total}} instaladas",
     "projectsTitle": "Espacios de trabajo de proyecto",
@@ -1174,12 +1152,6 @@
     "shiftClickHint": "{{name}} · Mayús+clic para alternar",
     "skillCount": "{{count}} skills",
     "deactivateConfirm": "¿Eliminar los {{count}} skills instalados de «{{name}}»?"
-  },
-  "lobsterWorkspace": {
-    "title": "Agentes Lobster",
-    "allAgents": "Todos los agentes Lobster",
-    "noAgents": "No hay agentes Lobster instalados",
-    "noAgentsHint": "Instala OpenClaw, Hermes Agent u otro asistente personal de clase lobster para verlo aquí."
   },
   "globalWorkspace": {
     "addButton": "Añadir {{count}} skills",

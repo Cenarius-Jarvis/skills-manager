@@ -310,7 +310,7 @@ function IdentityPairingCard() {
             ) : (
               <div className="mt-2 rounded-lg border border-border-subtle p-3" data-testid="pairing-preview">
                 <p className="text-[12px] text-muted">{t("devices.pairingPreviewIntro")}</p>
-                <p className="mt-1 font-mono text-[16px] font-semibold tracking-widest">
+                <p className="mt-1 font-mono text-[17px] font-semibold tracking-widest">
                   {preview.fingerprint}
                 </p>
                 <p className="mt-1 text-[12px]">

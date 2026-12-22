@@ -100,8 +100,22 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
   );
 }
 
+const DEFAULT_DEVICE_VIEW: DeviceViewContextValue = {
+  view: "local",
+  setView: () => {},
+  devicesPage: null,
+  refreshDevices: async () => {},
+  devicesLoading: false,
+  devicesError: null,
+};
+
 export function useDeviceView(): DeviceViewContextValue {
   const ctx = useContext(Ctx);
   if (!ctx) throw new Error("useDeviceView must be used within DeviceViewProvider");
   return ctx;
+}
+
+/** Falls back to the read-only local view when rendered without a provider (e.g. unit tests). */
+export function useOptionalDeviceView(): DeviceViewContextValue {
+  return useContext(Ctx) ?? DEFAULT_DEVICE_VIEW;
 }

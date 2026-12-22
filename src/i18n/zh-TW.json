@@ -17,10 +17,8 @@
     "name": "Skills Manager"
   },
   "sidebar": {
-    "dashboard": "Dashboard",
     "mySkills": "技能庫",
     "globalWorkspace": "全域工作區",
-    "lobsterAgents": "龍蝦 Agent",
     "installSkills": "安裝 Skills",
     "backup": "備份",
     "presets": "Preset",
@@ -41,7 +39,7 @@
       },
       "presets": {
         "title": "Preset",
-        "description": "把 Skills 組織成命名的 Preset。在任意工作區點擊 Preset 標籤，即可一鍵啟用或停用其全部 Skills。已啟用的 Preset 顯示 ✓，部分安裝的顯示數量。套用 Preset 是一次性操作，不會自動同步。"
+        "description": "把 Skills 組織成命名的 Preset。在任意工作區點擊 Preset 標籤，即可一鍵補齊缺少的 Skills，點旁邊的 × 則移除。已啟用的 Preset 顯示 ✓，部分安裝的顯示數量。套用 Preset 是一次性操作，不會自動同步。"
       },
       "install": {
         "title": "安裝 Skills",
@@ -82,18 +80,6 @@
       "open": "開啟",
       "toggle": "呼叫"
     }
-  },
-  "dashboard": {
-    "greeting": "你好！",
-    "summary": "Library 中 {{skills}} 個 Skills · 已接入 {{agents}} 個 Agent · {{projects}} 個 Project",
-    "librarySkills": "Library Skills",
-    "syncCoverage": "同步覆蓋",
-    "connectedAgents": "已接入 Agent",
-    "synced": "已同步",
-    "notSynced": "未同步",
-    "scanImport": "掃描本機 Skills 匯入",
-    "installNew": "安裝新 Skills",
-    "recentActivity": "近期動態"
   },
   "agentControl": {
     "title": "讓你的 Agent 管理 Skills",
@@ -316,7 +302,7 @@
     "restore": "連線並還原",
     "restoring": "正在還原…",
     "restoreSuccess": "備份已還原，技能已就緒。",
-    "hint": "之後隨時可以在側邊欄的「備份」頁連線或還原備份。"
+    "hint": "之後隨時可以從「設定」開啟備份頁，連線或還原備份。"
   },
   "mySkills": {
     "title": "技能庫",
@@ -352,18 +338,14 @@
     "viewDoc": "檢視文件",
     "noSkills": "沒有可顯示的 Skills",
     "addFirst": "點擊「安裝 Skills」開始新增到中央倉庫",
+    "scanImport": "掃描本機 Skills 匯入",
+    "installNew": "安裝新 Skills",
     "noMatch": "沒有符合當前搜尋或篩選條件的 Skills",
     "clearFilters": "清除篩選",
     "noPreset": "當前還沒有可用 Preset",
-    "currentPresetFallback": "當前 Preset",
     "presetCount": "{{count}} 個 Preset",
     "syncCoverage": "同步覆蓋",
     "syncSummary": "已同步 {{synced}} / {{total}}",
-    "agentTogglesTitle": "全域工作區",
-    "expandAgentToggles": "展開",
-    "collapseAgentToggles": "收起",
-    "agentToggleEnabled": "{{agent}} 已開啟",
-    "agentToggleDisabled": "{{agent}} 已關閉",
     "agentToggleNotInstalled": "未安裝",
     "agentToggleDisabledGlobally": "已在設定中停用",
     "agentUnavailableCount": "{{count}} 個不可用",
@@ -418,8 +400,6 @@
     "confirmUnsyncTitle": "確認取消同步範圍",
     "confirmSyncMessage": "將把「{{name}}」同步到以下 {{count}} 個 Agent。",
     "confirmUnsyncMessage": "將從以下 {{count}} 個 Agent 移除「{{name}}」的同步結果。",
-    "sourceRef": "來源位置",
-    "sourceResolved": "解析後來源",
     "sourceBranch": "分支 / 標籤",
     "sourceSubpath": "子路徑",
     "sourceRevision": "版本",
@@ -487,8 +467,10 @@
       "local": "本機",
       "import": "匯入",
       "git": "Git",
-      "skillssh": "skills.sh"
+      "skillssh": "skills.sh",
+      "website": "網站"
     },
+    "notePlaceholder": "新增備註…",
     "tags": {
       "filter": "標籤",
       "allTags": "全部標籤",
@@ -500,6 +482,9 @@
       "renameTag": "重新命名標籤",
       "deleteTag": "刪除標籤",
       "tagName": "標籤名稱",
+      "showAll": "展開全部 {{count}} 個",
+      "showFewer": "收合",
+      "foldedSelected": "（其中 {{count}} 個已選）",
       "manageHint": "右鍵重新命名或刪除",
       "tagRenamed": "標籤已重新命名",
       "tagDeleted": "標籤已刪除",
@@ -507,6 +492,7 @@
     },
     "selectMode": "多選",
     "selectedCount": "已選 {{count}} 個",
+    "notShownCount": "（其中 {{count}} 個未顯示）",
     "selectHint": "點擊 Skill 開始選擇",
     "batchUpdate": "更新 {{count}} 個",
     "batchUpdated": "已批次更新 {{count}} 個 Skill",
@@ -514,6 +500,7 @@
     "batchUpdateFailed": "{{count}} 個 Skill 更新失敗",
     "deleteSelected": "刪除 {{count}} 個",
     "batchDeleteConfirm": "確定徹底刪除選中的 {{count}} 個 Skill 嗎？中央倉庫檔案、Preset 關聯和已同步到各 Agent 的目標都會被移除。",
+    "batchDeleteConfirmWithHidden": "確定徹底刪除選中的 {{count}} 個 Skill（其中 {{hidden}} 個未顯示）嗎？中央倉庫檔案、Preset 關聯和已同步到各 Agent 的目標都會被移除。",
     "batchDeleted": "已刪除 {{count}} 個 Skill",
     "batchDeleteFailed": "{{count}} 個 Skill 刪除失敗",
     "batchToggleFailed": "{{count}} 個 Skill 更新失敗",
@@ -709,7 +696,7 @@
     "customAgent": "自訂",
     "addCustomAgent": "新增 Agent",
     "removeCustomAgent": "移除自訂 Agent",
-    "removeCustomAgentConfirm": "確定移除自訂 Agent「{{name}}」嗎？已同步的 Skills 將被解除關聯。",
+    "removeCustomAgentConfirm": "確定移除自訂 Agent「{{name}}」嗎？它目錄裡已有的 Skill 會保留。",
     "agentName": "Agent 名稱",
     "agentKey": "Agent 標識",
     "skillsPath": "Skills 路徑",
@@ -730,6 +717,9 @@
     "overridePathHint": "目前使用手動覆寫的 skills 路徑",
     "customAgentAdded": "自訂 Agent 已新增",
     "customAgentRemoved": "自訂 Agent 已移除",
+    "agentIcon": "圖示",
+    "noIcon": "無圖示",
+    "changeAgentIcon": "更改圖示",
     "selectFolder": "選擇",
     "addAgent": "新增",
     "globalConfig": "全域設定",
@@ -745,7 +735,7 @@
     "changeDir": "變更目錄",
     "openInFinder": "開啟資料夾",
     "syncMode": "預設同步模式",
-    "syncModeDesc": "建議使用符號連結，佔用空間極小且修改可即時生效。全域與專案工作區均生效；注意專案裡的符號連結指向本機中央庫，不會隨倉庫帶走。",
+    "syncModeDesc": "建議使用符號連結，佔用空間極小且修改可即時生效。全域與專案工作區均生效；注意專案裡的符號連結指向本機中央庫，不會隨倉庫帶走。例外：Antigravity 在 Windows 上使用複製；Antigravity 已安裝且啟用時，專案的 .agents/skills 目錄也使用複製，因為它讀不到那裡的連結。",
     "symlink": "符號連結",
     "copy": "檔案複製",
     "currentPreset": "當前 Preset",
@@ -951,6 +941,7 @@
     "selectAllSkills": "全選技能",
     "deselectAllSkills": "取消全選",
     "selectedCount": "已選 {{count}} 個",
+    "hiddenByFilters": "（其中 {{count}} 個被目前篩選隱藏）",
     "shiftHint": "按住 Shift 點擊可批量選擇",
     "clearTargets": "清空",
     "searchPlaceholder": "搜尋技能庫…",
@@ -967,8 +958,6 @@
     "toastRemovedFromProject": "已從 {{project}} 移除「{{skill}}」",
     "removeConfirmTitle": "從工作區移除",
     "removeConfirm": "從 {{project}}（{{agent}}）永久刪除「{{skill}}」資料夾？此操作無法復原。",
-    "add": "新增",
-    "installedShort": "已新增",
     "projectsTitle": "專案工作區",
     "projectsSummary": "{{installed}} / {{total}} 已新增",
     "errors": {
@@ -1180,12 +1169,6 @@
     "shiftClickHint": "{{name}} · Shift+點擊直接切換",
     "skillCount": "{{count}} 個 Skills",
     "deactivateConfirm": "從 \"{{name}}\" 中移除全部 {{count}} 個已安裝 Skills？"
-  },
-  "lobsterWorkspace": {
-    "title": "龍蝦 Agent",
-    "allAgents": "全部龍蝦 Agent",
-    "noAgents": "尚未安裝任何龍蝦 Agent",
-    "noAgentsHint": "安裝 OpenClaw、Hermes Agent 或其他龍蝦類個人助手後會自動出現在這裡。"
   },
   "globalWorkspace": {
     "title": "全域工作區",
