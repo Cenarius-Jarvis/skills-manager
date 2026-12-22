@@ -424,6 +424,68 @@ fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Independent Git library sources and their last verified snapshots.
+/// Deleting a source only deletes its configuration/cache, never remote data.
+fn migrate_v10_to_v11(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS repository_sources (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            device_id TEXT,
+            encrypted_url TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            skills_root TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS repository_source_snapshots (
+            source_id TEXT PRIMARY KEY REFERENCES repository_sources(id) ON DELETE CASCADE,
+            head_commit TEXT NOT NULL,
+            fetched_at INTEGER NOT NULL,
+            observed_at INTEGER NOT NULL,
+            skills_json TEXT NOT NULL
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+/// v11 → v12: Device trust ledger (paired public keys, verified message
+/// bindings/inbox, replay claims). Tables are created via the shared
+/// `initialize_trust_store` so the app and any CLI executor agree on the
+/// exact schema. Creating the tables does not pair any device.
+fn migrate_v11_to_v12(conn: &Connection) -> Result<()> {
+    super::device_pairing::initialize_trust_store(conn)
+}
+
+/// v12 → v13: the signed-receipt outbox and the execution ledger. Created
+/// via the shared initializer so the app, the CLI executor and the tests
+/// agree on the exact schema.
+fn migrate_v12_to_v13(conn: &Connection) -> Result<()> {
+    super::device_signed_executor::initialize_receipt_outbox(conn)
+}
+
+/// v13 → v14: durable records for in-flight signed updates. Each row pins
+/// the staging/backup locations and the phase of one update attempt, so a
+/// restart can tell exactly what a leftover directory belongs to.
+fn migrate_v13_to_v14(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS update_operations_v1 (
+            operation_id TEXT NOT NULL PRIMARY KEY,
+            device_id TEXT NOT NULL,
+            skill_name TEXT NOT NULL,
+            library_path TEXT NOT NULL,
+            staging_path TEXT NOT NULL,
+            backup_path TEXT NOT NULL,
+            old_hash TEXT NOT NULL,
+            new_hash TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );"
+    )?;
+    Ok(())
+}
+
 /// v14 → v15: per-target progress for one update operation. Written before
 /// a target is touched and advanced afterwards, so a restart can report
 /// exactly which agents were refreshed and which were not.
@@ -610,6 +672,7 @@ mod tests {
                 key: key.into(), display_name: key.into(),
                 skills_dir: path.to_string_lossy().into_owned(),
                 project_relative_skills_dir: None, category: ToolCategory::Coding,
+                icon: None,
             }).collect::<Vec<_>>();
         let mut disabled = tool_adapters::default_tool_adapters().into_iter()
             .map(|adapter| adapter.key).collect::<Vec<_>>();

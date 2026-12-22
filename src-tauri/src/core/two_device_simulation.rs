@@ -362,7 +362,7 @@ fn checked_fixture_update(current: &Path, candidate: &Path, old_hash: &str, new_
 
 #[test]
 fn two_device_simulation_updates_pinned_skill_and_protects_local_edits() -> Result<()> {
-    use crate::commands::skills::{resync_copy_targets, staged_path_for, swap_skill_directory};
+    use crate::commands::skills::{resync_copy_targets, staged_path_for, swap_skill_directory, unedited_copies};
     use super::repo_lock::RepoLock;
     let _guard = central_repo::test_base_dir_lock();
     let tmp = tempfile::tempdir()?;
@@ -401,6 +401,13 @@ fn two_device_simulation_updates_pinned_skill_and_protects_local_edits() -> Resu
         status: "ok".into(), update_status: "up_to_date".into(), last_checked_at: None,
         last_check_error: None,
     })?;
+    super::tool_service::set_custom_tool_paths(
+        &store,
+        &std::collections::HashMap::from([(
+            "codex".to_string(),
+            agent_root.to_string_lossy().into_owned(),
+        )]),
+    )?;
     let agent_target = native_managed_executor::deploy_new_slot(&store, "fixture-existing", "codex", &agent_root)?;
     assert_eq!(std::fs::read(agent_target.join("SKILL.md"))?, b"# fixture version 1");
 
@@ -464,16 +471,17 @@ fn two_device_simulation_updates_pinned_skill_and_protects_local_edits() -> Resu
     // This does not establish production safety against filesystem races.
     let _lock = RepoLock::acquire_foreground("fixture pinned update")?;
     checked_fixture_update(&current, &candidate, &action.expected_old_hash, &action.source_hash)?;
-    let stage = staged_path_for(current.to_str().unwrap());
+    let stage = staged_path_for(current.to_str().unwrap())?;
     assert!(!stage.exists());
     let staged = installer::install_from_local_to_destination(&candidate, Some("sample"), &stage)?;
     assert_eq!(staged.content_hash, action.source_hash);
+    let unedited = unedited_copies(&store, &store.get_skill_by_id(&action.skill_id)?.unwrap())?;
     swap_skill_directory(&stage, &current)?;
     store.update_skill_source_metadata(&action.skill_id, Some("https://example.invalid/fixture.git"),
         Some("sample"), Some("main"), Some(&action.source_commit))?;
     store.update_skill_after_install(&action.skill_id, "sample", staged.description.as_deref(),
         Some(&action.source_commit), Some(&action.source_commit), Some(&staged.content_hash), "up_to_date")?;
-    resync_copy_targets(&store, &action.skill_id)?;
+    resync_copy_targets(&store, &action.skill_id, &unedited)?;
     super::sync_metadata::write_all_from_db_unlocked(&store)?;
     assert_eq!(std::fs::read(current.join("SKILL.md"))?, b"# fixture version 2");
     assert_eq!(std::fs::read(current.join("keep.md"))?, b"keep");
