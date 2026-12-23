@@ -3,7 +3,7 @@ name: Build device management upgrade candidate
 # This candidate opens the normal data directory. Publish only CI artifacts.
 on:
   push:
-    branches: [codex/signed-device-status]
+    branches: [codex/signed-device-status, dev/merge-v1.47.0]
     paths:
       - '.github/workflows/upgrade-candidate.yml'
       - 'src-tauri/tauri.upgrade-candidate.conf.json'
