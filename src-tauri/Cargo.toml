@@ -46,7 +46,6 @@ fs2 = "0.4"
 unicode-normalization = "0.1"
 caseless = "0.2"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
-tiny_http = "0.12"
 anyhow = "1.0"
 chrono = "0.4"
 gethostname = "1"

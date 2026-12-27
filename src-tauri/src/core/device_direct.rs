@@ -18,13 +18,11 @@ use reqwest::blocking::Client;
 use ring::constant_time::verify_slices_are_equal;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::net::SocketAddr;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tiny_http::{Header, Method, Request, Response, Server};
 
 use super::audit_log::AuditDraft;
 use super::central_repo;
@@ -627,36 +625,66 @@ fn collect_health_response(store: &SkillStore) -> Result<DirectHealthResponse> {
     })
 }
 
-fn json_response<T: Serialize>(status: u16, value: &T) -> Response<std::io::Cursor<Vec<u8>>> {
-    let body = serde_json::to_string(value)
-        .unwrap_or_else(|_| r#"{"error":"serialization failed"}"#.to_string());
-    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-    Response::from_string(body)
-        .with_status_code(status)
-        .with_header(header)
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADER_COUNT: usize = 64;
+
+fn write_raw_json_response(stream: &mut TcpStream, status: u16, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "Error",
+    };
+    let bytes = body.as_bytes();
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(bytes);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
-fn error_response(status: u16, message: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
-    json_response(
+fn write_json_response<T: Serialize>(stream: &mut TcpStream, status: u16, value: &T) {
+    let body = serde_json::to_string(value)
+        .unwrap_or_else(|_| r#"{"error":"serialization failed"}"#.to_string());
+    write_raw_json_response(stream, status, &body);
+}
+
+fn write_error_response(stream: &mut TcpStream, status: u16, message: impl Into<String>) {
+    write_json_response(
+        stream,
         status,
         &serde_json::json!({
             "error": message.into(),
         }),
-    )
+    );
 }
 
-fn request_authorized(request: &Request, expected_token: Option<&str>) -> bool {
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, max_bytes: usize) -> Result<Option<String>> {
+    let mut line = String::new();
+    let n = reader.by_ref().take((max_bytes + 1) as u64).read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes {
+        bail!("HTTP header line exceeds {max_bytes} bytes");
+    }
+    Ok(Some(line))
+}
+
+fn request_authorized(auth_header: Option<&str>, expected_token: Option<&str>) -> bool {
     let Some(expected) = expected_token else {
         return true;
     };
-    let Some(auth_header) = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Authorization"))
-    else {
+    let Some(raw) = auth_header.map(str::trim) else {
         return false;
     };
-    let raw = auth_header.value.as_str().trim();
     let Some(provided) = raw
         .strip_prefix("Bearer ")
         .or_else(|| raw.strip_prefix("bearer "))
@@ -666,83 +694,142 @@ fn request_authorized(request: &Request, expected_token: Option<&str>) -> bool {
     verify_slices_are_equal(provided.trim().as_bytes(), expected.as_bytes()).is_ok()
 }
 
-fn handle_daemon_request(
-    mut request: Request,
+fn handle_daemon_connection(
+    mut stream: TcpStream,
     store: &SkillStore,
     allowed_roots: &[PathBuf],
     expected_token: Option<&str>,
 ) {
-    if !request_authorized(&request, expected_token) {
-        let _ = request.respond(error_response(401, "unauthorized"));
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let read_stream = match stream.try_clone() {
+        Ok(cloned) => cloned,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(read_stream);
+
+    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => return,
+        Err(err) => {
+            write_error_response(&mut stream, 400, format!("{err}"));
+            return;
+        }
+    };
+
+    let mut parts = request_line
+        .trim_end_matches(&['\r', '\n'][..])
+        .split_whitespace();
+    let (Some(method), Some(raw_target), Some(_version)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        write_error_response(&mut stream, 400, "malformed HTTP request line");
+        return;
+    };
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for _ in 0..MAX_HEADER_COUNT {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => {
+                write_error_response(&mut stream, 400, format!("{err}"));
+                return;
+            }
+        };
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    if !request_authorized(headers.get("authorization").map(String::as_str), expected_token) {
+        write_error_response(&mut stream, 401, "unauthorized");
         return;
     }
 
-    let path = request.url().split('?').next().unwrap_or(request.url());
-    let method = request.method().clone();
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     match (method, path) {
-        (Method::Get, "/v1/health") => match collect_health_response(store) {
-            Ok(health) => {
-                let _ = request.respond(json_response(200, &health));
-            }
-            Err(err) => {
-                let _ = request.respond(error_response(500, format!("{err:#}")));
-            }
+        ("GET", "/v1/health") => match collect_health_response(store) {
+            Ok(health) => write_json_response(&mut stream, 200, &health),
+            Err(err) => write_error_response(&mut stream, 500, format!("{err:#}")),
         },
-        (Method::Get, "/v1/state") => match collect_direct_state_snapshot(store, allowed_roots) {
-            Ok(snapshot) => {
-                let _ = request.respond(json_response(200, &snapshot));
-            }
-            Err(err) => {
-                let _ = request.respond(error_response(500, format!("{err:#}")));
-            }
+        ("GET", "/v1/state") => match collect_direct_state_snapshot(store, allowed_roots) {
+            Ok(snapshot) => write_json_response(&mut stream, 200, &snapshot),
+            Err(err) => write_error_response(&mut stream, 500, format!("{err:#}")),
         },
-        (Method::Post, "/v1/commands") => {
-            if let Some(len) = request.body_length() {
-                if len > MAX_COMMAND_BODY_BYTES {
-                    let _ = request.respond(error_response(413, "command payload exceeds 1 MiB"));
-                    return;
-                }
-            }
-            let mut body = Vec::new();
-            if let Err(err) = request
-                .as_reader()
-                .take((MAX_COMMAND_BODY_BYTES + 1) as u64)
-                .read_to_end(&mut body)
+        ("POST", "/v1/commands") => {
+            if headers
+                .get("transfer-encoding")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
             {
-                let _ = request.respond(error_response(400, format!("failed to read body: {err}")));
+                write_error_response(
+                    &mut stream,
+                    411,
+                    "chunked transfer encoding is not supported",
+                );
                 return;
             }
-            if body.len() > MAX_COMMAND_BODY_BYTES {
-                let _ = request.respond(error_response(413, "command payload exceeds 1 MiB"));
+            let Some(content_len) = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+            else {
+                write_error_response(&mut stream, 411, "Content-Length header is required");
+                return;
+            };
+            if content_len > MAX_COMMAND_BODY_BYTES {
+                write_error_response(&mut stream, 413, "command payload exceeds 1 MiB");
+                return;
+            }
+            if headers
+                .get("expect")
+                .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+            {
+                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = stream.flush();
+            }
+            let mut body = vec![0u8; content_len];
+            if let Err(err) = reader.read_exact(&mut body) {
+                write_error_response(&mut stream, 400, format!("failed to read body: {err}"));
                 return;
             }
             let message: SignedChannelMessage = match serde_json::from_slice(&body) {
                 Ok(msg) => msg,
                 Err(err) => {
-                    let _ = request
-                        .respond(error_response(400, format!("invalid signed command JSON: {err}")));
+                    write_error_response(
+                        &mut stream,
+                        400,
+                        format!("invalid signed command JSON: {err}"),
+                    );
                     return;
                 }
             };
-            let (receipt, receipt_payload) = match device_signed_executor::execute_single_signed_command(
-                store,
-                &message,
-                env!("CARGO_PKG_VERSION"),
-            ) {
-                Ok(res) => res,
-                Err(err) => {
-                    let _ = request.respond(error_response(400, format!("{err:#}")));
-                    return;
-                }
-            };
+            let (receipt, receipt_payload) =
+                match device_signed_executor::execute_single_signed_command(
+                    store,
+                    &message,
+                    env!("CARGO_PKG_VERSION"),
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        write_error_response(&mut stream, 400, format!("{err:#}"));
+                        return;
+                    }
+                };
             let state_snapshot = match collect_direct_state_snapshot(store, allowed_roots) {
                 Ok(snap) => snap,
                 Err(err) => {
-                    let _ = request.respond(error_response(
+                    write_error_response(
+                        &mut stream,
                         500,
                         format!("command executed, but collecting updated state failed: {err:#}"),
-                    ));
+                    );
                     return;
                 }
             };
@@ -751,11 +838,9 @@ fn handle_daemon_request(
                 receipt_payload,
                 state_snapshot,
             };
-            let _ = request.respond(json_response(200, &resp));
+            write_json_response(&mut stream, 200, &resp);
         }
-        _ => {
-            let _ = request.respond(error_response(404, "not found"));
-        }
+        _ => write_error_response(&mut stream, 404, "not found"),
     }
 }
 
@@ -786,10 +871,13 @@ pub fn serve_daemon_with_stop(
     let _ = devices::local_device_id(store)?;
     let _ = device_identity::ensure_identity(store)?;
 
-    let server = Server::http(bind_addr)
-        .map_err(|err| anyhow::anyhow!("failed to bind direct daemon on {bind_addr}: {err}"))?;
+    let listener = TcpListener::bind(bind_addr)
+        .with_context(|| format!("failed to bind direct daemon on {bind_addr}"))?;
+    listener
+        .set_nonblocking(true)
+        .context("failed to configure nonblocking listener")?;
     if let Some(tx) = ready_addr_tx {
-        if let Some(addr) = server.server_addr().to_ip() {
+        if let Ok(addr) = listener.local_addr() {
             let _ = tx.send(addr);
         }
     }
@@ -799,13 +887,15 @@ pub fn serve_daemon_with_stop(
         if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             break;
         }
-        match server.recv_timeout(Duration::from_millis(200)) {
-            Ok(Some(request)) => {
-                handle_daemon_request(request, store, allowed_roots, expected_token);
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                handle_daemon_connection(stream, store, allowed_roots, expected_token);
             }
-            Ok(None) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             Err(err) => {
-                log::warn!("direct daemon recv error: {err}");
+                log::warn!("direct daemon accept error: {err}");
                 break;
             }
         }
@@ -1275,6 +1365,7 @@ pub fn execute_direct_command(
 mod tests {
     use super::*;
     use crate::core::skill_store::SkillRecord;
+    use std::sync::Arc;
 
     struct OverrideGuard;
     impl OverrideGuard {

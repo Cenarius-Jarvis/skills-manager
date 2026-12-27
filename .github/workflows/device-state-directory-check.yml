@@ -52,6 +52,11 @@ jobs:
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib device_skill_mirror -- --test-threads=1
       - name: Test remote edit confinement
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib device_repository_edit -- --test-threads=1
+      - name: Test direct remote transport, daemon and SSH tunnel validation
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib core::device_direct::tests -- --test-threads=1
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib core::ssh_tunnel::tests -- --test-threads=1
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --bin skills-manager-cli devices_serve_cli_parses_flags -- --test-threads=1
       - name: Test legacy desktop startup on a copied configuration fixture
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib upgrade_v10_retains_preset_skills_and_agent_deployments
   frontend:
@@ -64,7 +69,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx vitest run src/views/Devices.test.tsx src/components/RemoteDeviceLibrary.test.tsx src/components/RemoteDeviceLibraryInventory.test.tsx src/components/RemoteSkillWorkspace.test.tsx
+      - run: npx vitest run src/views/Devices.test.tsx src/components/RemoteDeviceLibrary.test.tsx src/components/RemoteDeviceLibraryInventory.test.tsx src/components/RemoteSkillWorkspace.test.tsx src/components/RemoteAgentWorkspace.test.tsx src/components/Sidebar.remote.test.tsx src/context/DeviceViewContext.test.tsx
       - run: npm run build
       - run: node scripts/check-i18n.mjs
 
