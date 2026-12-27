@@ -146,6 +146,24 @@ fn receipt_payload(
     payload: Option<&SignedCommandPayload>,
     target_path: Option<String>,
 ) -> SignedReceiptPayload {
+    receipt_payload_with_version(
+        instruction_id,
+        status,
+        reason,
+        payload,
+        target_path,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+fn receipt_payload_with_version(
+    instruction_id: &str,
+    status: &str,
+    reason: Option<String>,
+    payload: Option<&SignedCommandPayload>,
+    target_path: Option<String>,
+    executor_version: &str,
+) -> SignedReceiptPayload {
     SignedReceiptPayload {
         schema: RECEIPT_SCHEMA,
         instruction_id: instruction_id.to_string(),
@@ -154,7 +172,7 @@ fn receipt_payload(
         skill_name: payload.and_then(|p| p.skill_name.clone()),
         agent_key: payload.map(|p| p.agent_key.clone()),
         target_path,
-        executor_version: env!("CARGO_PKG_VERSION").to_string(),
+        executor_version: executor_version.to_string(),
         finished_at: chrono::Utc::now().timestamp(),
     }
 }
@@ -178,6 +196,36 @@ fn sign_receipt(
     })
 }
 
+/// Verify a message against this device's paired manager keys and consume the
+/// replay claim and preparation slot, returning an explicit error on failure or replay.
+fn claim_command_strict(
+    store: &SkillStore,
+    message: &SignedChannelMessage,
+    now: i64,
+) -> Result<PreparedDeviceCommand> {
+    let manager_id = message.envelope.device_id.clone();
+    let signature = match hex::decode(&message.signature) {
+        Ok(bytes) if bytes.len() == 64 => bytes,
+        _ => bail!("invalid signature encoding"),
+    };
+    store.with_conn_mut(|conn| {
+        initialize_receipt_outbox(conn)?;
+        let claimed = verify_and_claim_paired(
+            conn,
+            &message.envelope,
+            &signature,
+            message.payload_json.as_bytes(),
+            &manager_id,
+            MessageKind::Command,
+            now,
+        )?
+        .context("signed command is a replay")?;
+        device_pairing::prepare_claimed_command_with(conn, claimed, now, |tx| {
+            mark_execution_started(tx, &message.envelope.message_id)
+        })
+    })
+}
+
 /// Verify a fetched message against this device's paired manager keys and
 /// consume the replay claim and preparation slot. Returns `None` when the
 /// message must be skipped (unknown signer, bad signature, replay).
@@ -192,6 +240,7 @@ fn claim_command(
         _ => bail!("invalid signature encoding"),
     };
     store.with_conn_mut(|conn| {
+        initialize_receipt_outbox(conn)?;
         match verify_and_claim_paired(
             conn,
             &message.envelope,
@@ -1493,6 +1542,109 @@ pub fn run_signed_once(store: &SkillStore, config: &SignedExecutorConfig) -> Res
     Ok(report)
 }
 
+fn run_claimed_payload(
+    store: &SkillStore,
+    payload: &SignedCommandPayload,
+) -> (&'static str, Option<String>, Option<String>) {
+    match signed_channel::validate_signed_command_payload(payload).and_then(|_| {
+        match payload.action.as_str() {
+            devices::ACTION_DEPLOY => execute_deploy(store, payload),
+            devices::ACTION_APPLY_REPOSITORY_EDIT => {
+                match super::device_repository_edit::apply(store, payload)? {
+                    Some(path) => Ok(path),
+                    None => execute_deploy(store, payload),
+                }
+            }
+            devices::ACTION_UNDEPLOY => execute_undeploy(store, payload),
+            devices::ACTION_LINK_LOCAL => execute_link_local(store, payload),
+            other => bail!("unsupported action {other:?}"),
+        }
+    }) {
+        Ok(path) => (
+            RECEIPT_STATUS_SUCCESS,
+            None,
+            Some(path.to_string_lossy().to_string()),
+        ),
+        Err(err) => {
+            let text = format!("{err:#}");
+            let rejected = text.contains("not authorized on this device")
+                || text.contains("does not match this device")
+                || text.contains("refusing to delete")
+                || text.contains("was modified locally")
+                || text.contains("already installed from a different source")
+                || text.contains("exists without a library record")
+                || text.contains("no recorded content hash");
+            let status = if rejected {
+                RECEIPT_STATUS_REJECTED
+            } else {
+                RECEIPT_STATUS_FAILED
+            };
+            (status, Some(text), None)
+        }
+    }
+}
+
+/// Synchronously verify, claim, authorize, execute, and sign a receipt for a
+/// single signed command (used by the direct HTTP daemon).
+pub fn execute_single_signed_command(
+    store: &SkillStore,
+    message: &SignedChannelMessage,
+    executor_version: &str,
+) -> Result<(SignedChannelMessage, SignedReceiptPayload)> {
+    let lock_path = central_repo::base_dir().join("signed-device-executor.lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let run_lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    fs2::FileExt::try_lock_exclusive(&run_lock)
+        .context("another signed execution cycle is in progress")?;
+
+    let payload = parse_command_payload(message)?;
+    if payload.issued_by != message.envelope.device_id {
+        bail!("signed command issuer does not match envelope signer");
+    }
+    let local_device_id = devices::local_device_id(store)?;
+    let identity = device_identity::ensure_identity(store)?;
+    let now = chrono::Utc::now().timestamp();
+    let _prepared = claim_command_strict(store, message, now)?;
+    let message_id = &message.envelope.message_id;
+
+    let (status, reason, target_path) = if payload.target_device != local_device_id {
+        (
+            RECEIPT_STATUS_REJECTED,
+            Some(format!(
+                "command target_device {:?} does not match this device {:?}",
+                payload.target_device, local_device_id
+            )),
+            None,
+        )
+    } else if authorized_agent_root(store, &payload.agent_key)?.is_none() {
+        (
+            RECEIPT_STATUS_REJECTED,
+            Some("agent is not authorized on this device".to_string()),
+            None,
+        )
+    } else {
+        run_claimed_payload(store, &payload)
+    };
+
+    let receipt = receipt_payload_with_version(
+        message_id,
+        status,
+        reason,
+        Some(&payload),
+        target_path,
+        executor_version,
+    );
+    let signed_receipt = sign_receipt(&identity, &receipt, chrono::Utc::now().timestamp())?;
+    store.with_conn(|conn| clear_execution_ledger(conn, message_id))?;
+    Ok((signed_receipt, receipt))
+}
+
 /// Execute one prepared command and answer with a signed receipt. Shared by
 /// the channel loop and the unprepared-claim recovery path, so a recovered
 /// command runs through exactly the same production code.
@@ -1505,39 +1657,11 @@ fn execute_prepared_and_ack(
     report: &mut SignedRunReport,
 ) {
     // From here on the device owes a receipt whatever happens.
-    let (status, reason, target_path): (&str, Option<String>, Option<String>) =
-            match signed_channel::validate_signed_command_payload(payload)
-                .and_then(|_| match payload.action.as_str() {
-                    devices::ACTION_DEPLOY => execute_deploy(store, payload),
-                    devices::ACTION_APPLY_REPOSITORY_EDIT => match super::device_repository_edit::apply(store, payload)? {
-                        Some(path) => Ok(path),
-                        None => execute_deploy(store, payload),
-                    },
-                    devices::ACTION_UNDEPLOY => execute_undeploy(store, payload),
-                    devices::ACTION_LINK_LOCAL => execute_link_local(store, payload),
-                    other => bail!("unsupported action {other:?}"),
-                }) {
-            Ok(path) => (devices::TASK_STATE_SUCCESS, None, Some(path.to_string_lossy().to_string())),
-            Err(err) => {
-                let text = format!("{err:#}");
-                let rejected = text.contains("not authorized on this device")
-                    || text.contains("refusing to delete")
-                    || text.contains("was modified locally")
-                    || text.contains("already installed from a different source")
-                    || text.contains("exists without a library record")
-                    || text.contains("no recorded content hash");
-                let status = if rejected {
-                    report.rejected += 1;
-                    RECEIPT_STATUS_REJECTED
-                } else {
-                    report.failed += 1;
-                    RECEIPT_STATUS_FAILED
-                };
-                (status, Some(text), None)
-            }
-        };
-    if status == RECEIPT_STATUS_SUCCESS {
-        report.executed += 1;
+    let (status, reason, target_path) = run_claimed_payload(store, payload);
+    match status {
+        RECEIPT_STATUS_SUCCESS => report.executed += 1,
+        RECEIPT_STATUS_REJECTED => report.rejected += 1,
+        _ => report.failed += 1,
     }
 
     let receipt = receipt_payload(

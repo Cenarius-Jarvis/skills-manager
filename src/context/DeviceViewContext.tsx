@@ -1,5 +1,5 @@
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import * as api from "../lib/tauri";
 import type { DevicesPage } from "../lib/tauri";
@@ -13,7 +13,9 @@ interface DeviceViewContextValue {
   view: DeviceView;
   setView: (v: DeviceView) => void;
   devicesPage: DevicesPage | null;
+  setDevicesPage: (page: DevicesPage) => void;
   refreshDevices: () => Promise<void>;
+  refreshDevice: (deviceId: string) => Promise<DevicesPage | null>;
   devicesLoading: boolean;
   devicesError: string | null;
 }
@@ -39,12 +41,13 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
       return "local";
     }
   });
-  const [devicesPage, setDevicesPage] = useState<DevicesPage | null>(null);
+  const [devicesPage, setDevicesPageState] = useState<DevicesPage | null>(null);
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [devicesError, setDevicesError] = useState<string | null>(null);
+  const lastAutoRefreshedViewRef = useRef<string | null>(null);
 
   const applyPage = useCallback((page: DevicesPage) => {
-    setDevicesPage(page);
+    setDevicesPageState(page);
     // Only a successful page read can invalidate a remembered selection.
     setViewState((current) => {
       if (current !== "local" && !page.devices.some((d) => d.id === current)) {
@@ -70,7 +73,39 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
     return () => { active = false; };
   }, [applyPage]);
 
-  // A user refresh must fetch the channel, not just reread cached DB rows.
+  const refreshDevice = useCallback(async (deviceId: string): Promise<DevicesPage | null> => {
+    setDevicesLoading(true);
+    setDevicesError(null);
+    try {
+      const dev = devicesPage?.devices.find((d) => d.id === deviceId);
+      const isDirect = Boolean(dev?.direct_connection && dev.direct_connection.mode !== "disabled");
+      const page = isDirect
+        ? await api.devicesRefreshDeviceDirect(deviceId)
+        : await api.devicesRefreshChannel();
+      applyPage(page);
+      return page;
+    } catch (err) {
+      setDevicesError(formatDeviceError(err));
+      return null;
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, [applyPage, devicesPage]);
+
+  // Automatically fetch live state when switching to a direct-connected device.
+  useEffect(() => {
+    if (view === "local") {
+      lastAutoRefreshedViewRef.current = null;
+      return;
+    }
+    const dev = devicesPage?.devices.find((d) => d.id === view);
+    const isDirect = Boolean(dev?.direct_connection && dev.direct_connection.mode !== "disabled");
+    if (!isDirect || lastAutoRefreshedViewRef.current === view) return;
+    lastAutoRefreshedViewRef.current = view;
+    void refreshDevice(view);
+  }, [view, devicesPage, refreshDevice]);
+
+  // A user refresh must fetch the channel (and direct devices), not just reread cached DB rows.
   const refreshDevices = useCallback(async () => {
     setDevicesLoading(true);
     setDevicesError(null);
@@ -94,7 +129,18 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <Ctx.Provider value={{ view, setView, devicesPage, refreshDevices, devicesLoading, devicesError }}>
+    <Ctx.Provider
+      value={{
+        view,
+        setView,
+        devicesPage,
+        setDevicesPage: applyPage,
+        refreshDevices,
+        refreshDevice,
+        devicesLoading,
+        devicesError,
+      }}
+    >
       {children}
     </Ctx.Provider>
   );
@@ -104,7 +150,9 @@ const DEFAULT_DEVICE_VIEW: DeviceViewContextValue = {
   view: "local",
   setView: () => {},
   devicesPage: null,
+  setDevicesPage: () => {},
   refreshDevices: async () => {},
+  refreshDevice: async () => null,
   devicesLoading: false,
   devicesError: null,
 };

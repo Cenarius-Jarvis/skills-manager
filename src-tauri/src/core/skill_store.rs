@@ -1611,6 +1611,14 @@ impl SkillStore {
     /// verified device state. A revoked signing key also invalidates it.
     pub fn has_trusted_device_state(&self, device_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        let direct_trusted: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1 AND value = '1')",
+            params![format!("device.direct_state_trusted.{device_id}")],
+            |row| row.get(0),
+        )?;
+        if direct_trusted {
+            return Ok(true);
+        }
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signed_state_watermarks_v1')",
             [], |row| row.get(0),

@@ -8,7 +8,7 @@ use app_lib::commands::{
     tools as tool_cmd,
 };
 use app_lib::core::{
-    app_state, audit_log::AuditDraft, central_repo, device_executor, device_inventory,
+    app_state, audit_log::AuditDraft, central_repo, device_direct, device_executor, device_inventory,
     device_signed_executor, devices, error::AppError, git_backup, git_fetcher, installer,
     library_layers, merge, path_guard, repo_lock::RepoLock, repository_sources, scenario_service,
     skill_metadata, skill_store::SkillStore, skillssh_api, sync_engine, sync_metadata,
@@ -1130,6 +1130,21 @@ enum DevicesCommand {
         #[arg(long)]
         agent_key: String,
     },
+    /// Run a local HTTP daemon for direct remote device management.
+    Serve {
+        /// Address and port to bind (default: 127.0.0.1:17420).
+        #[arg(long, default_value = "127.0.0.1:17420")]
+        bind: String,
+        /// Approved roots for linked inventory directories; repeat as needed.
+        #[arg(long = "allowed-root")]
+        allowed_roots: Vec<PathBuf>,
+        /// Bearer token required on all requests (required for non-loopback binds).
+        #[arg(long)]
+        token: Option<String>,
+        /// Path to a file containing the bearer token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Serialize)]
@@ -1217,6 +1232,25 @@ fn run_devices(args: DevicesArgs, store: &SkillStore, json: bool) -> anyhow::Res
                 }),
                 json,
             );
+            Ok(())
+        }
+        DevicesCommand::Serve {
+            bind,
+            allowed_roots,
+            token,
+            token_file,
+        } => {
+            let resolved_token = device_direct::resolve_daemon_token(
+                store,
+                token.as_deref(),
+                token_file.as_deref(),
+            )?;
+            device_direct::serve_daemon(
+                store,
+                &bind,
+                &allowed_roots,
+                resolved_token.as_deref(),
+            )?;
             Ok(())
         }
         DevicesCommand::RunOnce {
@@ -4814,6 +4848,39 @@ mod tests {
     use app_lib::core::tool_adapters::{CustomToolDef, ToolCategory};
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn devices_serve_cli_parses_flags() {
+        let parsed = Cli::try_parse_from([
+            "skills-manager-cli",
+            "devices",
+            "serve",
+            "--bind",
+            "127.0.0.1:17420",
+            "--allowed-root",
+            "/srv/skills",
+            "--token",
+            "secret-tok",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Devices(DevicesArgs {
+                command:
+                    DevicesCommand::Serve {
+                        bind,
+                        allowed_roots,
+                        token,
+                        token_file,
+                    },
+            }) => {
+                assert_eq!(bind, "127.0.0.1:17420");
+                assert_eq!(allowed_roots, vec![PathBuf::from("/srv/skills")]);
+                assert_eq!(token.as_deref(), Some("secret-tok"));
+                assert!(token_file.is_none());
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
 
     #[test]
     fn signed_state_cli_requires_explicit_agents() {

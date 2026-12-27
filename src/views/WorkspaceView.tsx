@@ -25,10 +25,12 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { cn, compactHomePath } from "../utils";
 import { useApp } from "../context/AppContext";
+import { useOptionalDeviceView } from "../context/DeviceViewContext";
 import { useSkillViewMode } from "../hooks/useSkillViewMode";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { PresetBar } from "../components/PresetBar";
 import { AgentIcon } from "../components/AgentIcon";
+import { RemoteAgentWorkspace } from "../components/RemoteAgentWorkspace";
 import { DetailSheet } from "../components/DetailSheet";
 import { SegmentedTabs } from "../components/SegmentedTabs";
 import { DetailEmptyPaper, DetailPaper } from "../components/DetailPaper";
@@ -248,6 +250,17 @@ export function WorkspaceView() {
   const navigate = useNavigate();
   const { t } = useTranslation();
   const { tools, managedSkills, presets, refreshManagedSkills, refreshTools } = useApp();
+  const {
+    view: deviceView,
+    devicesPage,
+    refreshDevice,
+    setDevicesPage,
+    devicesLoading,
+  } = useOptionalDeviceView();
+  const remoteDevice =
+    deviceView !== "local"
+      ? devicesPage?.devices.find((d) => d.id === deviceView) ?? null
+      : null;
 
   const [viewMode, setViewMode] = useSkillViewMode();
   const [search, setSearch] = useState("");
@@ -360,7 +373,7 @@ export function WorkspaceView() {
   // is shown (#287). Scoped to the overview (currentToolKey === null); the
   // detail view derives its own count from `localSkills`.
   useEffect(() => {
-    if (currentToolKey) return;
+    if (currentToolKey || remoteDevice) return;
     if (installedTools.length === 0) {
       setLocalCountByAgent({});
       return;
@@ -394,7 +407,7 @@ export function WorkspaceView() {
     // on-disk presence without changing the managed count, but still produces a
     // fresh array via refreshManagedSkills (the file watcher triggers it), so
     // the overview counts re-scan and stay accurate (#287).
-  }, [currentToolKey, installedTools, managedSkills]);
+  }, [currentToolKey, installedTools, managedSkills, remoteDevice]);
 
   useEffect(() => {
     localDetailRequestRef.current += 1;
@@ -827,6 +840,20 @@ export function WorkspaceView() {
       </>
     );
   };
+
+  if (remoteDevice) {
+    return (
+      <RemoteAgentWorkspace
+        device={remoteDevice}
+        agentKey={agentKey}
+        loading={devicesLoading}
+        onRefresh={async () => {
+          await refreshDevice(remoteDevice.id);
+        }}
+        onPageUpdated={setDevicesPage}
+      />
+    );
+  }
 
   if (installedTools.length === 0) {
     return (

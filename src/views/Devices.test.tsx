@@ -64,6 +64,9 @@ const pageFixture: DevicesPage = {
 const tauri = vi.hoisted(() => ({
   devicesGetPage: vi.fn(),
   devicesRefreshChannel: vi.fn(),
+  devicesSetDirectConnection: vi.fn(),
+  devicesTestDirectConnection: vi.fn(),
+  devicesRefreshDeviceDirect: vi.fn(),
   devicesCreateInstruction: vi.fn(),
   devicesCreateSignedInstruction: vi.fn(),
   // Identity & pairing APIs used by the devices page card.
@@ -206,5 +209,70 @@ describe("Devices page", () => {
     const error = container.querySelector('[data-testid="devices-error"]');
     expect(error).not.toBeNull();
     expect(error!.textContent).toContain("channel unreachable");
+  });
+
+  it("opens direct setup modal, tests connection, and saves + syncs", async () => {
+    tauri.devicesGetPage.mockResolvedValue(pageFixture);
+    tauri.devicesTestDirectConnection.mockResolvedValue({
+      ok: true,
+      latency_ms: 12,
+      device_id: "dev-1",
+      device_name: "lab-box",
+      platform: "linux",
+      executor_version: "1.47.0",
+      device_id_matches: true,
+    });
+    const syncedPage: DevicesPage = {
+      ...pageFixture,
+      devices: [
+        {
+          ...pageFixture.devices[0],
+          direct_connection: {
+            mode: "ssh_tunnel",
+            ssh_host: "E470C",
+            ssh_port: null,
+            remote_port: 17420,
+            base_url: null,
+            has_token: false,
+            insecure_skip_tls_verify: false,
+          },
+        },
+      ],
+    };
+    tauri.devicesSetDirectConnection.mockResolvedValue(syncedPage);
+    tauri.devicesRefreshDeviceDirect.mockResolvedValue(syncedPage);
+
+    await act(async () => root.render(<Devices />));
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="device-direct-config-dev-1"]')?.click();
+    });
+
+    const dialog = container.querySelector('[data-testid="direct-config-dialog-dev-1"]');
+    expect(dialog).not.toBeNull();
+
+    const sshInput = dialog!.querySelector<HTMLInputElement>('[data-testid="direct-ssh-host"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(sshInput, "E470C");
+      sshInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => {
+      dialog!.querySelector<HTMLButtonElement>('[data-testid="direct-test-btn"]')?.click();
+    });
+    expect(tauri.devicesTestDirectConnection).toHaveBeenCalledWith(
+      "dev-1",
+      expect.objectContaining({ mode: "ssh_tunnel", ssh_host: "E470C", remote_port: 17420 })
+    );
+    expect(dialog!.querySelector('[data-testid="direct-test-result"]')?.textContent)
+      .toContain("devices.directConfig.testSuccess");
+
+    await act(async () => {
+      dialog!.querySelector<HTMLButtonElement>('[data-testid="direct-save-btn"]')?.click();
+    });
+    expect(tauri.devicesSetDirectConnection).toHaveBeenCalledOnce();
+    expect(tauri.devicesRefreshDeviceDirect).toHaveBeenCalledWith("dev-1");
+    expect(container.querySelector('[data-testid="device-transport-dev-1"]')?.textContent)
+      .toContain("devices.transport.ssh_tunnel");
   });
 });

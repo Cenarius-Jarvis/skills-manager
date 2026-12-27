@@ -1,0 +1,1596 @@
+//! Direct remote device management over an HTTP(S) control plane
+//! (either directly or forwarded through a managed SSH tunnel).
+//!
+//! Remote side (`serve_daemon`):
+//! - `GET /v1/health` -> device identity, platform, version, timestamp
+//! - `GET /v1/state` -> real-time authorized agents, agent deployments, and central library
+//! - `POST /v1/commands` -> verifies & executes a `SignedChannelMessage` synchronously
+//!   and returns the signed receipt plus a fresh `DirectStateSnapshot`
+//!
+//! Manager side:
+//! - Stores per-device `DirectConnectionConfig` under `device.direct.<device_id>`
+//! - Stores cached `Vec<RemoteAgentInfo>` under `device.known_agents.<device_id>`
+//! - Tests health, pulls live state snapshots into the local SQLite projection,
+//!   and dispatches signed commands synchronously without waiting for Git polling.
+
+use anyhow::{bail, Context, Result};
+use reqwest::blocking::Client;
+use ring::constant_time::verify_slices_are_equal;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+use super::audit_log::AuditDraft;
+use super::central_repo;
+use super::device_envelope::{self, MessageKind};
+use super::device_executor;
+use super::device_identity;
+use super::device_pairing;
+use super::device_signed_executor::{
+    self, SignedReceiptPayload, RECEIPT_STATUS_SUCCESS, RECEIPT_STATUS_UNKNOWN,
+};
+use super::devices::{
+    self, AgentStateReport, DeviceInstructionRow, DeviceLibraryView, DeviceRow,
+    DeviceSkillRecordRow, DeviceStateReport, LibraryReport,
+};
+use super::signed_channel::{self, SignedChannelMessage, SignedCommandPayload};
+use super::skill_store::SkillStore;
+use super::ssh_tunnel::{self, SshTunnelManager};
+use super::tool_adapters;
+
+pub const DIRECT_PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_DIRECT_PORT: u16 = 17420;
+const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
+const DAEMON_TOKEN_SETTING: &str = "device.daemon_token";
+const AGENT_AUTH_PREFIX: &str = "device.agent_auth.";
+const DIRECT_CONFIG_PREFIX: &str = "device.direct.";
+const KNOWN_AGENTS_PREFIX: &str = "device.known_agents.";
+const SKILL_DESCRIPTIONS_PREFIX: &str = "device.skill_descriptions.";
+const DIRECT_STATE_TRUSTED_PREFIX: &str = "device.direct_state_trusted.";
+const DIRECT_REQUEST_PREFIX: &str = "device.direct-request.v1.";
+
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+const HTTP_COMMAND_TIMEOUT_SECS: u64 = 120;
+
+fn default_remote_port() -> u16 {
+    DEFAULT_DIRECT_PORT
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectTransportMode {
+    #[default]
+    Disabled,
+    SshTunnel,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectConnectionConfig {
+    #[serde(default)]
+    pub mode: DirectTransportMode,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default = "default_remote_port")]
+    pub remote_port: u16,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub insecure_skip_tls_verify: bool,
+}
+
+impl Default for DirectConnectionConfig {
+    fn default() -> Self {
+        Self {
+            mode: DirectTransportMode::Disabled,
+            ssh_host: None,
+            ssh_port: None,
+            remote_port: DEFAULT_DIRECT_PORT,
+            base_url: None,
+            bearer_token: None,
+            insecure_skip_tls_verify: false,
+        }
+    }
+}
+
+/// Frontend input payload for saving or testing a direct connection.
+/// When `bearer_token` is `None` and `clear_token` is `false`, the existing
+/// stored token is preserved.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DirectConnectionConfigInput {
+    pub mode: DirectTransportMode,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default = "default_remote_port")]
+    pub remote_port: u16,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub clear_token: bool,
+    #[serde(default)]
+    pub insecure_skip_tls_verify: bool,
+}
+
+/// Redacted view safe to send to the frontend (never includes raw bearer token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectConnectionView {
+    pub mode: DirectTransportMode,
+    pub ssh_host: Option<String>,
+    pub ssh_port: Option<u16>,
+    pub remote_port: u16,
+    pub base_url: Option<String>,
+    pub has_token: bool,
+    pub insecure_skip_tls_verify: bool,
+}
+
+impl Default for DirectConnectionView {
+    fn default() -> Self {
+        Self {
+            mode: DirectTransportMode::Disabled,
+            ssh_host: None,
+            ssh_port: None,
+            remote_port: DEFAULT_DIRECT_PORT,
+            base_url: None,
+            has_token: false,
+            insecure_skip_tls_verify: false,
+        }
+    }
+}
+
+impl From<&DirectConnectionConfig> for DirectConnectionView {
+    fn from(config: &DirectConnectionConfig) -> Self {
+        Self {
+            mode: config.mode,
+            ssh_host: config.ssh_host.clone(),
+            ssh_port: config.ssh_port,
+            remote_port: config.remote_port,
+            base_url: config.base_url.clone(),
+            has_token: config
+                .bearer_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
+            insecure_skip_tls_verify: config.insecure_skip_tls_verify,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAgentInfo {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectHealthResponse {
+    pub schema: u32,
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub executor_version: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub executor_version: String,
+    pub device_id_matches: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectStateSnapshot {
+    pub schema: u32,
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub executor_version: String,
+    pub reported_at: i64,
+    #[serde(default)]
+    pub authorized_agents: Vec<RemoteAgentInfo>,
+    pub state: DeviceStateReport,
+    pub library: LibraryReport,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub skill_descriptions: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectCommandResponse {
+    pub receipt: SignedChannelMessage,
+    pub receipt_payload: SignedReceiptPayload,
+    pub state_snapshot: DirectStateSnapshot,
+}
+
+// ── Settings keys & validation ──
+
+fn direct_config_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{DIRECT_CONFIG_PREFIX}{device_id}"))
+}
+
+fn known_agents_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{KNOWN_AGENTS_PREFIX}{device_id}"))
+}
+
+fn skill_descriptions_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{SKILL_DESCRIPTIONS_PREFIX}{device_id}"))
+}
+
+fn direct_trusted_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{DIRECT_STATE_TRUSTED_PREFIX}{device_id}"))
+}
+
+fn direct_request_key(instruction_id: &str) -> String {
+    format!("{DIRECT_REQUEST_PREFIX}{instruction_id}")
+}
+
+fn normalize_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("base_url is required for HTTP direct mode");
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        bail!("base_url must not contain whitespace or control characters");
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| anyhow::anyhow!("base_url must start with http:// or https://"))?;
+    let host_part = rest.split('/').next().unwrap_or("");
+    if host_part.is_empty() {
+        bail!("base_url must include a host");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_bearer_token(token: &str) -> Result<()> {
+    if token.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        bail!("bearer token must not contain control or newline characters");
+    }
+    Ok(())
+}
+
+pub fn validate_direct_config(config: &DirectConnectionConfig) -> Result<()> {
+    if config.remote_port == 0 {
+        bail!("remote_port must be non-zero");
+    }
+    if config.ssh_port == Some(0) {
+        bail!("ssh_port must be non-zero");
+    }
+    if let Some(token) = &config.bearer_token {
+        validate_bearer_token(token)?;
+    }
+    match config.mode {
+        DirectTransportMode::Disabled => {}
+        DirectTransportMode::SshTunnel => {
+            let host = config
+                .ssh_host
+                .as_deref()
+                .context("ssh_host is required for SSH tunnel mode")?;
+            ssh_tunnel::validate_ssh_host(host)?;
+        }
+        DirectTransportMode::Http => {
+            let url = config
+                .base_url
+                .as_deref()
+                .context("base_url is required for HTTP direct mode")?;
+            normalize_base_url(url)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn merge_config_input(
+    existing: Option<&DirectConnectionConfig>,
+    input: DirectConnectionConfigInput,
+) -> Result<DirectConnectionConfig> {
+    let bearer_token = if input.clear_token {
+        None
+    } else {
+        match input.bearer_token {
+            None => existing.and_then(|cfg| cfg.bearer_token.clone()),
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        }
+    };
+    let ssh_host = input
+        .ssh_host
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let base_url = match input
+        .base_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) if input.mode == DirectTransportMode::Http => Some(normalize_base_url(&url)?),
+        Some(url) => Some(url.trim_end_matches('/').to_string()),
+        None => None,
+    };
+
+    let merged = DirectConnectionConfig {
+        mode: input.mode,
+        ssh_host,
+        ssh_port: input.ssh_port,
+        remote_port: input.remote_port,
+        base_url,
+        bearer_token,
+        insecure_skip_tls_verify: input.insecure_skip_tls_verify,
+    };
+    validate_direct_config(&merged)?;
+    Ok(merged)
+}
+
+pub fn get_direct_config(store: &SkillStore, device_id: &str) -> Result<DirectConnectionConfig> {
+    let key = direct_config_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(DirectConnectionConfig::default());
+    };
+    if raw.trim().is_empty() {
+        return Ok(DirectConnectionConfig::default());
+    }
+    serde_json::from_str(&raw).context("saved direct connection config is invalid JSON")
+}
+
+pub fn get_direct_view(store: &SkillStore, device_id: &str) -> Result<DirectConnectionView> {
+    let cfg = get_direct_config(store, device_id)?;
+    Ok(DirectConnectionView::from(&cfg))
+}
+
+pub fn has_direct_connection(store: &SkillStore, device_id: &str) -> Result<bool> {
+    let cfg = get_direct_config(store, device_id)?;
+    Ok(cfg.mode != DirectTransportMode::Disabled)
+}
+
+pub fn list_direct_device_ids(store: &SkillStore) -> Result<Vec<String>> {
+    let devices = store.get_devices()?;
+    let mut out = Vec::new();
+    for dev in devices {
+        if has_direct_connection(store, &dev.id)? {
+            out.push(dev.id);
+        }
+    }
+    Ok(out)
+}
+
+pub fn save_direct_config(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    input: DirectConnectionConfigInput,
+) -> Result<DirectConnectionConfig> {
+    devices::validate_device_id(device_id)?;
+    store
+        .get_device(device_id)?
+        .with_context(|| format!("device {device_id} not found"))?;
+    let existing = get_direct_config(store, device_id).ok();
+    let merged = merge_config_input(existing.as_ref(), input)?;
+    let key = direct_config_key(device_id)?;
+    store.set_setting(&key, &serde_json::to_string(&merged)?)?;
+    if merged.mode == DirectTransportMode::Disabled {
+        store.set_setting(&direct_trusted_key(device_id)?, "")?;
+    }
+    tunnels.invalidate(device_id);
+    Ok(merged)
+}
+
+pub fn get_known_agents(store: &SkillStore, device_id: &str) -> Result<Vec<RemoteAgentInfo>> {
+    let key = known_agents_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).context("saved known agents list is invalid JSON")
+}
+
+pub fn get_skill_descriptions(
+    store: &SkillStore,
+    device_id: &str,
+) -> Result<HashMap<String, String>> {
+    let key = skill_descriptions_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(HashMap::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    serde_json::from_str(&raw).context("saved skill descriptions map is invalid JSON")
+}
+
+// ── Remote-side state collection & HTTP daemon ──
+
+pub fn is_loopback_bind(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if port_str.parse::<u16>().is_ok()
+            && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolve_daemon_token(
+    store: &SkillStore,
+    cli_token: Option<&str>,
+    cli_token_file: Option<&Path>,
+) -> Result<Option<String>> {
+    if let Some(tok) = cli_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            validate_bearer_token(trimmed)?;
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if let Some(path) = cli_token_file {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read token file {}", path.display()))?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            validate_bearer_token(trimmed)?;
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if let Ok(env_tok) = std::env::var("SKILLS_MANAGER_DAEMON_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            validate_bearer_token(trimmed)?;
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if let Some(db_tok) = store.get_setting(DAEMON_TOKEN_SETTING)? {
+        let trimmed = db_tok.trim();
+        if !trimmed.is_empty() {
+            validate_bearer_token(trimmed)?;
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn collect_authorized_agents(store: &SkillStore) -> Result<Vec<(RemoteAgentInfo, PathBuf)>> {
+    let rows: Vec<(String, String)> = store.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM settings WHERE key LIKE 'device.agent_auth.%' AND length(value) > 0 ORDER BY key",
+        )?;
+        let mapped = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(mapped)
+    })?;
+
+    let adapters = tool_adapters::all_tool_adapters(store);
+    let mut out = Vec::new();
+    for (setting_key, root_value) in rows {
+        let Some(agent_key) = setting_key.strip_prefix(AGENT_AUTH_PREFIX) else {
+            continue;
+        };
+        if devices::validate_agent_key(agent_key).is_err() {
+            continue;
+        }
+        let root_path = PathBuf::from(root_value.trim());
+        if !root_path.is_absolute() {
+            continue;
+        }
+        let display_name = adapters
+            .iter()
+            .find(|a| a.key == agent_key)
+            .map(|a| a.display_name.clone());
+        out.push((
+            RemoteAgentInfo {
+                key: agent_key.to_string(),
+                name: display_name,
+                root_path: Some(root_path.to_string_lossy().to_string()),
+            },
+            root_path,
+        ));
+    }
+    Ok(out)
+}
+
+pub fn collect_direct_state_snapshot(
+    store: &SkillStore,
+    extra_allowed_roots: &[PathBuf],
+) -> Result<DirectStateSnapshot> {
+    let device_id = devices::local_device_id(store)?;
+    let device_name = devices::local_device_name(store);
+    let platform = std::env::consts::OS.to_string();
+    let executor_version = env!("CARGO_PKG_VERSION").to_string();
+    let now = chrono::Utc::now().timestamp();
+
+    let authorized = collect_authorized_agents(store)?;
+    let authorized_agents: Vec<RemoteAgentInfo> =
+        authorized.iter().map(|(info, _)| info.clone()).collect();
+
+    let mut effective_roots: Vec<PathBuf> = Vec::new();
+    let central_skills = central_repo::skills_dir();
+    if central_skills.is_dir() {
+        effective_roots.push(central_skills);
+    }
+    for root in extra_allowed_roots {
+        if !effective_roots.contains(root) {
+            effective_roots.push(root.clone());
+        }
+    }
+
+    let mut existing_mappings = Vec::new();
+    let mut missing_agents = Vec::new();
+    for (info, root_path) in &authorized {
+        match std::fs::symlink_metadata(root_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing_agents.push(AgentStateReport {
+                    key: info.key.clone(),
+                    skills: Vec::new(),
+                });
+            }
+            _ => {
+                existing_mappings.push(device_executor::AgentMapping {
+                    key: info.key.clone(),
+                    dir: root_path.clone(),
+                });
+            }
+        }
+    }
+
+    let mut state = if existing_mappings.is_empty() {
+        DeviceStateReport {
+            schema: devices::DEVICE_PROTOCOL_VERSION,
+            device_id: device_id.clone(),
+            reported_at: now,
+            executing: Vec::new(),
+            agents: missing_agents,
+        }
+    } else {
+        let mut report = device_executor::build_state_report(
+            &device_id,
+            &existing_mappings,
+            &effective_roots,
+            now,
+        )?;
+        report.agents.extend(missing_agents);
+        report
+    };
+    state.agents.sort_by(|a, b| a.key.cmp(&b.key));
+
+    let library = devices::library_report_from_store(store, &device_id, now)?;
+
+    let mut skill_descriptions = HashMap::new();
+    if let Ok(skills) = store.get_all_skills() {
+        for skill in skills {
+            if let Some(desc) = skill.description.filter(|d| !d.trim().is_empty()) {
+                skill_descriptions.insert(skill.name, desc);
+            }
+        }
+    }
+
+    Ok(DirectStateSnapshot {
+        schema: DIRECT_PROTOCOL_VERSION,
+        device_id,
+        device_name,
+        platform,
+        executor_version,
+        reported_at: now,
+        authorized_agents,
+        state,
+        library,
+        skill_descriptions,
+    })
+}
+
+fn collect_health_response(store: &SkillStore) -> Result<DirectHealthResponse> {
+    let device_id = devices::local_device_id(store)?;
+    let device_name = devices::local_device_name(store);
+    Ok(DirectHealthResponse {
+        schema: DIRECT_PROTOCOL_VERSION,
+        device_id,
+        device_name,
+        platform: std::env::consts::OS.to_string(),
+        executor_version: env!("CARGO_PKG_VERSION").to_string(),
+        timestamp: chrono::Utc::now().timestamp(),
+    })
+}
+
+fn json_response<T: Serialize>(status: u16, value: &T) -> Response<std::io::Cursor<Vec<u8>>> {
+    let body = serde_json::to_string(value)
+        .unwrap_or_else(|_| r#"{"error":"serialization failed"}"#.to_string());
+    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+    Response::from_string(body)
+        .with_status_code(status)
+        .with_header(header)
+}
+
+fn error_response(status: u16, message: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
+    json_response(
+        status,
+        &serde_json::json!({
+            "error": message.into(),
+        }),
+    )
+}
+
+fn request_authorized(request: &Request, expected_token: Option<&str>) -> bool {
+    let Some(expected) = expected_token else {
+        return true;
+    };
+    let Some(auth_header) = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+    else {
+        return false;
+    };
+    let raw = auth_header.value.as_str().trim();
+    let Some(provided) = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    verify_slices_are_equal(provided.trim().as_bytes(), expected.as_bytes()).is_ok()
+}
+
+fn handle_daemon_request(
+    mut request: Request,
+    store: &SkillStore,
+    allowed_roots: &[PathBuf],
+    expected_token: Option<&str>,
+) {
+    if !request_authorized(&request, expected_token) {
+        let _ = request.respond(error_response(401, "unauthorized"));
+        return;
+    }
+
+    let path = request.url().split('?').next().unwrap_or(request.url());
+    let method = request.method().clone();
+
+    match (method, path) {
+        (Method::Get, "/v1/health") => match collect_health_response(store) {
+            Ok(health) => {
+                let _ = request.respond(json_response(200, &health));
+            }
+            Err(err) => {
+                let _ = request.respond(error_response(500, format!("{err:#}")));
+            }
+        },
+        (Method::Get, "/v1/state") => match collect_direct_state_snapshot(store, allowed_roots) {
+            Ok(snapshot) => {
+                let _ = request.respond(json_response(200, &snapshot));
+            }
+            Err(err) => {
+                let _ = request.respond(error_response(500, format!("{err:#}")));
+            }
+        },
+        (Method::Post, "/v1/commands") => {
+            if let Some(len) = request.body_length() {
+                if len > MAX_COMMAND_BODY_BYTES {
+                    let _ = request.respond(error_response(413, "command payload exceeds 1 MiB"));
+                    return;
+                }
+            }
+            let mut body = Vec::new();
+            if let Err(err) = request
+                .as_reader()
+                .take((MAX_COMMAND_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut body)
+            {
+                let _ = request.respond(error_response(400, format!("failed to read body: {err}")));
+                return;
+            }
+            if body.len() > MAX_COMMAND_BODY_BYTES {
+                let _ = request.respond(error_response(413, "command payload exceeds 1 MiB"));
+                return;
+            }
+            let message: SignedChannelMessage = match serde_json::from_slice(&body) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    let _ = request
+                        .respond(error_response(400, format!("invalid signed command JSON: {err}")));
+                    return;
+                }
+            };
+            let (receipt, receipt_payload) = match device_signed_executor::execute_single_signed_command(
+                store,
+                &message,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = request.respond(error_response(400, format!("{err:#}")));
+                    return;
+                }
+            };
+            let state_snapshot = match collect_direct_state_snapshot(store, allowed_roots) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    let _ = request.respond(error_response(
+                        500,
+                        format!("command executed, but collecting updated state failed: {err:#}"),
+                    ));
+                    return;
+                }
+            };
+            let resp = DirectCommandResponse {
+                receipt,
+                receipt_payload,
+                state_snapshot,
+            };
+            let _ = request.respond(json_response(200, &resp));
+        }
+        _ => {
+            let _ = request.respond(error_response(404, "not found"));
+        }
+    }
+}
+
+pub fn validate_daemon_bind(bind_addr: &str, token: Option<&str>) -> Result<()> {
+    let non_empty_token = token.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(tok) = non_empty_token {
+        validate_bearer_token(tok)?;
+    }
+    if !is_loopback_bind(bind_addr) && non_empty_token.is_none() {
+        bail!(
+            "refusing to start daemon on non-loopback address {bind_addr:?} without a bearer token; \
+             pass --token, --token-file, or set SKILLS_MANAGER_DAEMON_TOKEN"
+        );
+    }
+    Ok(())
+}
+
+/// Start the blocking HTTP daemon until `stop` becomes `true` (or forever if `None`).
+pub fn serve_daemon_with_stop(
+    store: &SkillStore,
+    bind_addr: &str,
+    allowed_roots: &[PathBuf],
+    token: Option<&str>,
+    stop: Option<&AtomicBool>,
+    ready_addr_tx: Option<std::sync::mpsc::Sender<SocketAddr>>,
+) -> Result<()> {
+    validate_daemon_bind(bind_addr, token)?;
+    let _ = devices::local_device_id(store)?;
+    let _ = device_identity::ensure_identity(store)?;
+
+    let server = Server::http(bind_addr)
+        .map_err(|err| anyhow::anyhow!("failed to bind direct daemon on {bind_addr}: {err}"))?;
+    if let Some(tx) = ready_addr_tx {
+        if let Some(addr) = server.server_addr().to_ip() {
+            let _ = tx.send(addr);
+        }
+    }
+
+    let expected_token = token.map(str::trim).filter(|t| !t.is_empty());
+    loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+        match server.recv_timeout(Duration::from_millis(200)) {
+            Ok(Some(request)) => {
+                handle_daemon_request(request, store, allowed_roots, expected_token);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!("direct daemon recv error: {err}");
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn serve_daemon(
+    store: &SkillStore,
+    bind_addr: &str,
+    allowed_roots: &[PathBuf],
+    token: Option<&str>,
+) -> Result<()> {
+    validate_daemon_bind(bind_addr, token)?;
+    eprintln!(
+        "skills-manager direct daemon listening on http://{bind_addr} (auth={})",
+        if token.is_some_and(|t| !t.trim().is_empty()) {
+            "bearer"
+        } else {
+            "none/loopback"
+        }
+    );
+    serve_daemon_with_stop(store, bind_addr, allowed_roots, token, None, None)
+}
+
+// ── Manager-side HTTP client & DB snapshot projection ──
+
+fn build_http_client(insecure_skip_tls_verify: bool, timeout_secs: u64) -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .danger_accept_invalid_certs(insecure_skip_tls_verify)
+        .build()
+        .context("failed to initialize HTTP client")
+}
+
+fn resolve_endpoint_base(
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    config: &DirectConnectionConfig,
+) -> Result<String> {
+    validate_direct_config(config)?;
+    match config.mode {
+        DirectTransportMode::Disabled => bail!("direct connection is disabled for {device_id}"),
+        DirectTransportMode::SshTunnel => {
+            let host = config
+                .ssh_host
+                .as_deref()
+                .context("ssh_host is required for SSH tunnel mode")?;
+            let local_port =
+                tunnels.ensure_tunnel(device_id, host, config.ssh_port, config.remote_port)?;
+            Ok(format!("http://127.0.0.1:{local_port}"))
+        }
+        DirectTransportMode::Http => {
+            let url = config
+                .base_url
+                .as_deref()
+                .context("base_url is required for HTTP direct mode")?;
+            normalize_base_url(url)
+        }
+    }
+}
+
+fn send_json_get<T: for<'de> Deserialize<'de>>(
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    config: &DirectConnectionConfig,
+    path: &str,
+) -> Result<T> {
+    let base = resolve_endpoint_base(tunnels, device_id, config)?;
+    let url = format!("{base}{path}");
+    let client = build_http_client(config.insecure_skip_tls_verify, HTTP_CONNECT_TIMEOUT_SECS)?;
+    let mut req = client.get(&url);
+    if let Some(tok) = config.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = match req.send() {
+        Ok(resp) => resp,
+        Err(err) => {
+            if config.mode == DirectTransportMode::SshTunnel {
+                tunnels.invalidate(device_id);
+            }
+            return Err(err).with_context(|| format!("failed to reach {url}"));
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().unwrap_or_default();
+        bail!("remote device returned HTTP {status}: {body}");
+    }
+    resp.json::<T>()
+        .with_context(|| format!("invalid JSON response from {url}"))
+}
+
+fn send_json_post<B: Serialize, T: for<'de> Deserialize<'de>>(
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    config: &DirectConnectionConfig,
+    path: &str,
+    payload: &B,
+) -> Result<T> {
+    let base = resolve_endpoint_base(tunnels, device_id, config)?;
+    let url = format!("{base}{path}");
+    let client = build_http_client(config.insecure_skip_tls_verify, HTTP_COMMAND_TIMEOUT_SECS)?;
+    let mut req = client.post(&url).json(payload);
+    if let Some(tok) = config.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = match req.send() {
+        Ok(resp) => resp,
+        Err(err) => {
+            if config.mode == DirectTransportMode::SshTunnel {
+                tunnels.invalidate(device_id);
+            }
+            return Err(err).with_context(|| format!("failed to send command to {url}"));
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().unwrap_or_default();
+        bail!("remote device returned HTTP {status}: {body}");
+    }
+    resp.json::<T>()
+        .with_context(|| format!("invalid JSON response from {url}"))
+}
+
+pub fn test_direct_connection(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    input: DirectConnectionConfigInput,
+) -> Result<DirectConnectionTestResult> {
+    devices::validate_device_id(device_id)?;
+    let existing = get_direct_config(store, device_id).ok();
+    let config = merge_config_input(existing.as_ref(), input)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("choose SSH tunnel or HTTP/HTTPS mode to test the connection");
+    }
+    let start = Instant::now();
+    let health: DirectHealthResponse = send_json_get(tunnels, device_id, &config, "/v1/health")?;
+    let latency_ms = start.elapsed().as_millis() as u64;
+    Ok(DirectConnectionTestResult {
+        ok: true,
+        latency_ms,
+        device_id_matches: health.device_id == device_id,
+        device_id: health.device_id,
+        device_name: health.device_name,
+        platform: health.platform,
+        executor_version: health.executor_version,
+    })
+}
+
+pub fn fetch_direct_snapshot(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+) -> Result<DirectStateSnapshot> {
+    let config = get_direct_config(store, device_id)?;
+    send_json_get(tunnels, device_id, &config, "/v1/state")
+}
+
+pub fn import_direct_snapshot(store: &SkillStore, snapshot: &DirectStateSnapshot) -> Result<()> {
+    devices::validate_device_id(&snapshot.device_id)?;
+    devices::validate_state_report(&snapshot.state)?;
+    devices::validate_library_report(&snapshot.library, &snapshot.device_id)?;
+    if snapshot.state.device_id != snapshot.device_id {
+        bail!("direct snapshot state device_id mismatch");
+    }
+    let mut seen_agents = HashSet::new();
+    for agent in &snapshot.authorized_agents {
+        devices::validate_agent_key(&agent.key)?;
+        if !seen_agents.insert(&agent.key) {
+            bail!("duplicate authorized agent key {:?}", agent.key);
+        }
+    }
+
+    let device_name = if snapshot.device_name.trim().is_empty() {
+        snapshot.device_id.clone()
+    } else {
+        snapshot.device_name.clone()
+    };
+    let platform = (!snapshot.platform.trim().is_empty()).then(|| snapshot.platform.clone());
+
+    store.upsert_device(&DeviceRow {
+        id: snapshot.device_id.clone(),
+        name: device_name,
+        platform,
+        created_at: snapshot.reported_at.max(1),
+        last_seen_at: Some(snapshot.reported_at),
+        last_state_commit: Some("direct".to_string()),
+    })?;
+    store.update_device_last_seen(&snapshot.device_id, snapshot.reported_at, "direct")?;
+    store.set_setting(&direct_trusted_key(&snapshot.device_id)?, "1")?;
+
+    let mut skill_rows = Vec::new();
+    for agent in &snapshot.state.agents {
+        for skill in &agent.skills {
+            skill_rows.push(DeviceSkillRecordRow {
+                device_id: snapshot.device_id.clone(),
+                agent_key: agent.key.clone(),
+                skill_name: skill.name.clone(),
+                content_hash: skill.content_hash.clone(),
+                deployed_at: skill.deployed_at,
+                reported_commit: Some("direct".to_string()),
+            });
+        }
+    }
+    store.replace_device_skill_records(&snapshot.device_id, &skill_rows)?;
+
+    let lib = snapshot.library.clone();
+    store.update_device_library_projection(&snapshot.device_id, |current| {
+        let prev_ts = current
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<DeviceLibraryView>(s).ok())
+            .and_then(|v| v.reported_at);
+        if prev_ts.is_some_and(|old| lib.reported_at < old) {
+            if let Some(existing) = current {
+                return Ok(existing);
+            }
+        }
+        let view = DeviceLibraryView {
+            state: "complete".to_string(),
+            reported_at: Some(lib.reported_at),
+            skills: lib.skills,
+        };
+        Ok(serde_json::to_string(&view)?)
+    })?;
+
+    store.set_setting(
+        &known_agents_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.authorized_agents)?,
+    )?;
+    store.set_setting(
+        &skill_descriptions_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.skill_descriptions)?,
+    )?;
+    Ok(())
+}
+
+pub fn refresh_device_direct(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+) -> Result<DirectStateSnapshot> {
+    let snapshot = fetch_direct_snapshot(store, tunnels, device_id)?;
+    if snapshot.device_id != device_id {
+        bail!(
+            "remote device reported id {:?}, expected {:?}",
+            snapshot.device_id,
+            device_id
+        );
+    }
+    import_direct_snapshot(store, &snapshot)?;
+    Ok(snapshot)
+}
+
+fn verify_direct_receipt(
+    store: &SkillStore,
+    device_id: &str,
+    expected_command_id: &str,
+    response: &DirectCommandResponse,
+) -> Result<()> {
+    let parsed_payload: SignedReceiptPayload =
+        serde_json::from_str(&response.receipt.payload_json)
+            .context("direct receipt payload_json is invalid")?;
+    if parsed_payload != response.receipt_payload {
+        bail!("direct receipt payload mismatch");
+    }
+    if parsed_payload.instruction_id != expected_command_id {
+        bail!("direct receipt does not match sent command id");
+    }
+    let key_id = &response.receipt.envelope.key_id;
+    let paired = store.with_conn(|conn| {
+        device_pairing::trusted_public_key(conn, device_id, key_id, MessageKind::Receipt)
+    })?;
+    if let Some((public_key, active)) = paired {
+        if !active {
+            bail!("receipt signing key for {device_id} is revoked");
+        }
+        let signature = hex::decode(&response.receipt.signature)
+            .context("direct receipt signature is invalid hex")?;
+        let now = chrono::Utc::now().timestamp();
+        if response.receipt.envelope.issued_at > now + 30
+            || response.receipt.envelope.expires_at <= now - 30
+        {
+            bail!("direct receipt envelope timestamp is outside acceptable window");
+        }
+        device_envelope::verify_envelope(
+            &response.receipt.envelope,
+            &signature,
+            response.receipt.payload_json.as_bytes(),
+            &public_key,
+            device_id,
+            key_id,
+            MessageKind::Receipt,
+            response.receipt.envelope.issued_at,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_direct_command(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    action: &str,
+    skill_url: Option<&str>,
+    skill_branch: Option<&str>,
+    skill_subpath: Option<&str>,
+    skill_name: Option<&str>,
+    agent_key: &str,
+    ttl_secs: Option<i64>,
+) -> Result<DeviceInstructionRow> {
+    let config = get_direct_config(store, device_id)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("direct connection is disabled for {device_id}");
+    }
+    let identity = device_identity::ensure_identity(store)?;
+    let trim = |value: Option<&str>| {
+        value
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let normalized_action = match action.trim() {
+        "remove" => devices::ACTION_UNDEPLOY,
+        other => other,
+    };
+    let skill_commit = match normalized_action {
+        devices::ACTION_DEPLOY => {
+            let url = skill_url
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .context("deploy requires a skill repository URL")?;
+            Some(devices::resolve_remote_head(url, trim(skill_branch).as_deref())?)
+        }
+        _ => None,
+    };
+    let payload = SignedCommandPayload {
+        schema: signed_channel::SIGNED_COMMAND_SCHEMA,
+        action: normalized_action.to_string(),
+        skill_url: trim(skill_url),
+        skill_branch: trim(skill_branch),
+        skill_subpath: trim(skill_subpath),
+        skill_commit,
+        skill_name: trim(skill_name),
+        agent_key: agent_key.trim().to_string(),
+        issued_by: identity.device_id.clone(),
+        issued_by_name: Some(devices::local_device_name(store)),
+        target_device: device_id.trim().to_string(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let ttl = ttl_secs.unwrap_or(signed_channel::DEFAULT_COMMAND_TTL_SECS);
+    let message = signed_channel::create_signed_command(&identity, device_id, &payload, now, ttl)?;
+
+    let response: DirectCommandResponse =
+        send_json_post(tunnels, device_id, &config, "/v1/commands", &message)?;
+    verify_direct_receipt(store, device_id, &message.envelope.message_id, &response)?;
+
+    let state = match response.receipt_payload.status.as_str() {
+        RECEIPT_STATUS_SUCCESS => devices::TASK_STATE_SUCCESS,
+        RECEIPT_STATUS_UNKNOWN => devices::TASK_STATE_UNKNOWN,
+        _ => devices::TASK_STATE_FAILED,
+    };
+    let detail = response
+        .receipt_payload
+        .reason
+        .as_ref()
+        .map(|r| r.chars().take(500).collect::<String>());
+    let row = DeviceInstructionRow {
+        id: message.envelope.message_id.clone(),
+        device_id: device_id.to_string(),
+        action: payload.action.clone(),
+        skill_url: payload.skill_url.clone(),
+        skill_branch: payload.skill_branch.clone(),
+        skill_subpath: payload.skill_subpath.clone(),
+        skill_name: payload.skill_name.clone(),
+        agent_key: payload.agent_key.clone(),
+        created_at: message.envelope.issued_at,
+        expires_at: Some(message.envelope.expires_at),
+        created_by: Some(payload.issued_by.clone()),
+        instruction_commit: Some("direct".to_string()),
+        receipt_commit: Some("direct".to_string()),
+        state: state.to_string(),
+        receipt_status: Some(response.receipt_payload.status.clone()),
+        receipt_reason: None,
+        receipt_detail: detail.clone(),
+        receipt_at: Some(response.receipt_payload.finished_at),
+        executor_version: Some(response.receipt_payload.executor_version.clone()),
+    };
+
+    store.with_conn_mut(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO device_instructions (
+                id, device_id, action, skill_url, skill_branch, skill_subpath, skill_name,
+                agent_key, created_at, expires_at, created_by, instruction_commit,
+                receipt_commit, state, receipt_status, receipt_reason, receipt_detail,
+                receipt_at, executor_version
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(id) DO UPDATE SET
+                receipt_commit = excluded.receipt_commit,
+                state = excluded.state,
+                receipt_status = excluded.receipt_status,
+                receipt_reason = excluded.receipt_reason,
+                receipt_detail = excluded.receipt_detail,
+                receipt_at = excluded.receipt_at,
+                executor_version = excluded.executor_version",
+            rusqlite::params![
+                row.id,
+                row.device_id,
+                row.action,
+                row.skill_url,
+                row.skill_branch,
+                row.skill_subpath,
+                row.skill_name,
+                row.agent_key,
+                row.created_at,
+                row.expires_at,
+                row.created_by,
+                row.instruction_commit,
+                row.receipt_commit,
+                row.state,
+                row.receipt_status,
+                row.receipt_reason,
+                row.receipt_detail,
+                row.receipt_at,
+                row.executor_version,
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+            rusqlite::params![direct_request_key(&row.id)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    if response.state_snapshot.device_id == device_id {
+        import_direct_snapshot(store, &response.state_snapshot)?;
+    }
+
+    store.log_audit(
+        AuditDraft::new("device.instruction.direct_execute")
+            .ok()
+            .tool(payload.agent_key.as_str())
+            .detail(format!(
+                "direct command {} ({}/{}) on device {} -> {}",
+                row.id, payload.action, payload.agent_key, device_id, row.state
+            )),
+    );
+
+    if response.receipt_payload.status != RECEIPT_STATUS_SUCCESS {
+        bail!(
+            "{}",
+            response
+                .receipt_payload
+                .reason
+                .unwrap_or_else(|| "remote command failed".to_string())
+        );
+    }
+
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::skill_store::SkillRecord;
+
+    struct OverrideGuard;
+    impl OverrideGuard {
+        fn set(base: &Path) -> Self {
+            central_repo::set_test_base_dir_override(Some(base.to_path_buf()));
+            OverrideGuard
+        }
+    }
+    impl Drop for OverrideGuard {
+        fn drop(&mut self) {
+            central_repo::set_test_base_dir_override(None);
+        }
+    }
+
+    #[test]
+    fn config_validation_rejects_ssh_injection_invalid_urls_and_requires_token_for_non_loopback() {
+        let bad_ssh = DirectConnectionConfig {
+            mode: DirectTransportMode::SshTunnel,
+            ssh_host: Some("-oProxyCommand=id".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_direct_config(&bad_ssh).is_err());
+
+        let bad_url = DirectConnectionConfig {
+            mode: DirectTransportMode::Http,
+            base_url: Some("ftp://192.168.1.10:17420".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_direct_config(&bad_url).is_err());
+
+        let good_url = DirectConnectionConfig {
+            mode: DirectTransportMode::Http,
+            base_url: Some("https://192.168.1.10:17420/".to_string()),
+            bearer_token: Some("secret-token".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_direct_config(&good_url).is_ok());
+
+        // Loopback bind works without token; non-loopback requires token.
+        assert!(validate_daemon_bind("127.0.0.1:17420", None).is_ok());
+        assert!(validate_daemon_bind("localhost:17420", None).is_ok());
+        assert!(validate_daemon_bind("0.0.0.0:17420", None).is_err());
+        assert!(validate_daemon_bind("0.0.0.0:17420", Some("  ")).is_err());
+        assert!(validate_daemon_bind("0.0.0.0:17420", Some("top-secret")).is_ok());
+    }
+
+    #[test]
+    fn merge_config_preserves_existing_token_unless_cleared_or_replaced() {
+        let existing = DirectConnectionConfig {
+            mode: DirectTransportMode::Http,
+            base_url: Some("http://127.0.0.1:17420".to_string()),
+            bearer_token: Some("keep-me".to_string()),
+            ..Default::default()
+        };
+
+        let kept = merge_config_input(
+            Some(&existing),
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: 17420,
+                base_url: Some("http://127.0.0.1:17420/".to_string()),
+                bearer_token: None,
+                clear_token: false,
+                insecure_skip_tls_verify: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.bearer_token.as_deref(), Some("keep-me"));
+        assert_eq!(kept.base_url.as_deref(), Some("http://127.0.0.1:17420"));
+        assert!(DirectConnectionView::from(&kept).has_token);
+
+        let cleared = merge_config_input(
+            Some(&existing),
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: 17420,
+                base_url: Some("http://127.0.0.1:17420".to_string()),
+                bearer_token: None,
+                clear_token: true,
+                insecure_skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+        assert!(cleared.bearer_token.is_none());
+        assert!(!DirectConnectionView::from(&cleared).has_token);
+    }
+
+    #[test]
+    fn end_to_end_loopback_daemon_health_state_and_signed_commands() {
+        let _guard = central_repo::test_base_dir_lock();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote_base = remote_dir.path().join("sm-base");
+        let remote_skills_dir = remote_base.join("skills");
+        let demo_skill_dir = remote_skills_dir.join("demo-skill");
+        std::fs::create_dir_all(&demo_skill_dir).unwrap();
+        std::fs::write(
+            demo_skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo description\n---\n# Demo\n",
+        )
+        .unwrap();
+        let _override = OverrideGuard::set(&remote_base);
+
+        let remote_store = Arc::new(SkillStore::new(&remote_dir.path().join("remote.db")).unwrap());
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-remote-e470c")
+            .unwrap();
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_NAME, "E470C")
+            .unwrap();
+        let remote_identity = device_identity::ensure_identity(&remote_store).unwrap();
+        remote_store
+            .insert_skill(&SkillRecord {
+                id: "skill-demo".to_string(),
+                name: "demo-skill".to_string(),
+                description: Some("Demo description".to_string()),
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: demo_skill_dir.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 100,
+                updated_at: 100,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        let codex_root = remote_dir.path().join("agent-codex");
+        let empty_hermes_root = remote_dir.path().join("agent-hermes-empty");
+        std::fs::create_dir_all(&codex_root).unwrap();
+        std::fs::create_dir_all(&empty_hermes_root).unwrap();
+        device_signed_executor::authorize_agent(&remote_store, "codex", &codex_root).unwrap();
+        device_signed_executor::authorize_agent(&remote_store, "hermes", &empty_hermes_root)
+            .unwrap();
+
+        let manager_dir = tempfile::tempdir().unwrap();
+        let manager_store = SkillStore::new(&manager_dir.path().join("manager.db")).unwrap();
+        manager_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-manager-win")
+            .unwrap();
+        let manager_identity = device_identity::ensure_identity(&manager_store).unwrap();
+
+        // Pair both directions: remote trusts manager commands; manager trusts remote receipts.
+        let manager_manifest = manager_identity
+            .pairing_manifest(&[MessageKind::Command])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &remote_store,
+            &serde_json::to_string(&manager_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let remote_manifest = remote_identity
+            .pairing_manifest(&[MessageKind::Receipt])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &manager_store,
+            &serde_json::to_string(&remote_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop_thread = stop.clone();
+        let store_thread = remote_store.clone();
+        let token = "test-bearer-secret";
+        let server_thread = std::thread::spawn(move || {
+            serve_daemon_with_stop(
+                &store_thread,
+                "127.0.0.1:0",
+                &[],
+                Some(token),
+                Some(&stop_thread),
+                Some(tx),
+            )
+            .unwrap();
+        });
+        struct StopGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                if let Some(h) = self.1.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _stop_guard = StopGuard(stop, Some(server_thread));
+
+        let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        // Verify bearer auth rejection (401) and acceptance (200).
+        let raw_client = Client::builder().build().unwrap();
+        let unauth_resp = raw_client
+            .get(format!("{base_url}/v1/health"))
+            .send()
+            .unwrap();
+        assert_eq!(unauth_resp.status().as_u16(), 401);
+        let wrong_resp = raw_client
+            .get(format!("{base_url}/v1/health"))
+            .bearer_auth("wrong-token")
+            .send()
+            .unwrap();
+        assert_eq!(wrong_resp.status().as_u16(), 401);
+
+        // Register remote device on manager and configure direct HTTP transport.
+        manager_store
+            .upsert_device(&DeviceRow {
+                id: "dev-remote-e470c".to_string(),
+                name: "E470C".to_string(),
+                platform: Some("linux".to_string()),
+                created_at: 1,
+                last_seen_at: None,
+                last_state_commit: None,
+            })
+            .unwrap();
+        let tunnels = SshTunnelManager::new();
+        save_direct_config(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: addr.port(),
+                base_url: Some(base_url.clone()),
+                bearer_token: Some(token.to_string()),
+                clear_token: false,
+                insecure_skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+
+        let health_test = test_direct_connection(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: addr.port(),
+                base_url: Some(base_url),
+                bearer_token: None, // preserves saved token
+                clear_token: false,
+                insecure_skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+        assert!(health_test.ok);
+        assert!(health_test.device_id_matches);
+        assert_eq!(health_test.device_name, "E470C");
+
+        // Initial GET /v1/state: includes both codex and 0-skill hermes + central library.
+        let snapshot = refresh_device_direct(&manager_store, &tunnels, "dev-remote-e470c").unwrap();
+        assert_eq!(snapshot.authorized_agents.len(), 2);
+        assert!(snapshot.authorized_agents.iter().any(|a| a.key == "hermes"));
+        assert_eq!(snapshot.library.skills.len(), 1);
+        assert_eq!(snapshot.library.skills[0].name, "demo-skill");
+        assert!(manager_store.has_trusted_device_state("dev-remote-e470c").unwrap());
+        assert_eq!(get_known_agents(&manager_store, "dev-remote-e470c").unwrap().len(), 2);
+
+        // Execute link-local -> codex via POST /v1/commands.
+        let link_row = execute_direct_command(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "link-local",
+            None,
+            None,
+            None,
+            Some("demo-skill"),
+            "codex",
+            None,
+        )
+        .unwrap();
+        assert_eq!(link_row.state, devices::TASK_STATE_SUCCESS);
+        assert!(codex_root.join("demo-skill").join("SKILL.md").exists());
+        let records = manager_store
+            .get_device_skill_records(Some("dev-remote-e470c"))
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].agent_key, "codex");
+        assert_eq!(records[0].skill_name, "demo-skill");
+
+        // Execute remove -> undeploy from codex via POST /v1/commands.
+        let remove_row = execute_direct_command(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "remove",
+            None,
+            None,
+            None,
+            Some("demo-skill"),
+            "codex",
+            None,
+        )
+        .unwrap();
+        assert_eq!(remove_row.state, devices::TASK_STATE_SUCCESS);
+        assert!(!codex_root.join("demo-skill").exists());
+        assert!(manager_store
+            .get_device_skill_records(Some("dev-remote-e470c"))
+            .unwrap()
+            .is_empty());
+    }
+}

@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   X,
 } from "lucide-react";
@@ -15,6 +16,12 @@ import { useNavigate } from "react-router-dom";
 import * as api from "../lib/tauri";
 import type { DeviceInstructionRow, DeviceWithStatus } from "../lib/tauri";
 import { hasAgentIcon } from "../lib/agentIcons";
+import { useOptionalDeviceView } from "../context/DeviceViewContext";
+import {
+  getRemoteTransportKind,
+  isDirectConnectionEnabled,
+  mergeRemoteAgents,
+} from "../lib/remoteAgents";
 import { cn } from "../utils";
 import { StateBadge } from "../views/Devices";
 import { AgentIcon } from "./AgentIcon";
@@ -58,6 +65,7 @@ export function RemoteDeviceLibrary({
   const { t, i18n } = useTranslation();
   const locale = i18n.language;
   const navigate = useNavigate();
+  const { setDevicesPage } = useOptionalDeviceView();
 
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [search, setSearch] = useState("");
@@ -100,13 +108,21 @@ export function RemoteDeviceLibrary({
     return () => window.removeEventListener("keydown", onKey);
   }, [assigningSkillName, busyAgent]);
 
-  const knownAgents = useMemo(() => {
-    const set = new Set<string>();
-    for (const record of device.skill_records) {
-      set.add(record.agent_key);
+  const isDirect = isDirectConnectionEnabled(device);
+  const transport = getRemoteTransportKind(device);
+
+  const mergedAgents = useMemo(() => mergeRemoteAgents(device), [device]);
+  const knownAgents = useMemo(
+    () => mergedAgents.map((agent) => agent.key),
+    [mergedAgents]
+  );
+  const agentDisplayName = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const agent of mergedAgents) {
+      map.set(agent.key, agent.displayName);
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [device.skill_records]);
+    return map;
+  }, [mergedAgents]);
 
   const deployedAgentsBySkill = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -160,14 +176,23 @@ export function RemoteDeviceLibrary({
         skillName,
         agentKey: trimmedAgent,
       });
-      setQueuedActions((prev) => ({
-        ...prev,
-        [`${skillName}:${trimmedAgent}`]: action,
-      }));
-      setAssignFeedback({
-        kind: "success",
-        text: t("devices.instructionQueued", { agent: trimmedAgent }),
-      });
+      if (isDirect) {
+        const updatedPage = await api.devicesGetPage();
+        setDevicesPage(updatedPage);
+        setAssignFeedback({
+          kind: "success",
+          text: t("devices.directApplied", { agent: trimmedAgent }),
+        });
+      } else {
+        setQueuedActions((prev) => ({
+          ...prev,
+          [`${skillName}:${trimmedAgent}`]: action,
+        }));
+        setAssignFeedback({
+          kind: "success",
+          text: t("devices.instructionQueued", { agent: trimmedAgent }),
+        });
+      }
       if (assign && customAgent.trim() === trimmedAgent) {
         setCustomAgent("");
       }
@@ -244,30 +269,32 @@ export function RemoteDeviceLibrary({
         </div>
       )}
 
-      <div
-        className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-700 dark:text-amber-300"
-        role={snapshotWarnings?.length ? "alert" : "status"}
-        data-testid="remote-snapshot-notice"
-      >
-        <p>{t("devices.cachedProjectionNotice")}</p>
-        <p className="mt-1" data-testid="remote-report-authenticity">
-          {t("devices.reportUnauthenticated")}
-        </p>
-        {snapshotWarnings == null ? (
-          <p className="mt-1">{t("devices.channelNotChecked")}</p>
-        ) : snapshotWarnings.length > 0 ? (
-          <>
-            <p className="mt-1 font-medium">{t("devices.channelIncomplete")}</p>
-            <ul className="mt-1 list-inside list-disc">
-              {snapshotWarnings.map((warning, index) => (
-                <li key={index}>{warning}</li>
-              ))}
-            </ul>
-          </>
-        ) : (
-          <p className="mt-1">{t("devices.channelNoWarnings")}</p>
-        )}
-      </div>
+      {!isDirect && (
+        <div
+          className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-700 dark:text-amber-300"
+          role={snapshotWarnings?.length ? "alert" : "status"}
+          data-testid="remote-snapshot-notice"
+        >
+          <p>{t("devices.cachedProjectionNotice")}</p>
+          <p className="mt-1" data-testid="remote-report-authenticity">
+            {t("devices.reportUnauthenticated")}
+          </p>
+          {snapshotWarnings == null ? (
+            <p className="mt-1">{t("devices.channelNotChecked")}</p>
+          ) : snapshotWarnings.length > 0 ? (
+            <>
+              <p className="mt-1 font-medium">{t("devices.channelIncomplete")}</p>
+              <ul className="mt-1 list-inside list-disc">
+                {snapshotWarnings.map((warning, index) => (
+                  <li key={index}>{warning}</li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p className="mt-1">{t("devices.channelNoWarnings")}</p>
+          )}
+        </div>
+      )}
 
       <div className="app-panel p-4" data-testid={`remote-device-${device.id}`}>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -276,6 +303,18 @@ export function RemoteDeviceLibrary({
             {device.name}
           </span>
           {device.platform && <span className="app-badge text-[11px]">{device.platform}</span>}
+          <span
+            data-testid={`remote-transport-${transport}`}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]",
+              isDirect
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                : "border-border-subtle bg-surface text-muted"
+            )}
+          >
+            {isDirect && <ShieldCheck className="h-3 w-3" />}
+            {t(`devices.transport.${transport}`)}
+          </span>
           <span
             className={cn(
               "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]",
@@ -627,15 +666,18 @@ export function RemoteDeviceLibrary({
                         <div className="flex min-w-0 items-center gap-2">
                           <AgentIcon
                             agentKey={agentKey}
+                            displayName={agentDisplayName.get(agentKey) ?? agentKey}
                             className="h-5 w-5 rounded-md"
                           />
                           <div className="min-w-0">
                             <div className="truncate font-mono text-[13px] font-medium text-primary">
-                              {agentKey}
+                              {agentDisplayName.get(agentKey) && agentDisplayName.get(agentKey) !== agentKey
+                                ? `${agentDisplayName.get(agentKey)} (${agentKey})`
+                                : agentKey}
                             </div>
                             <div className="text-[11px] text-muted">
                               {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
-                              {queuedAction ? ` · ${t("devices.state.pending")}` : ""}
+                              {!isDirect && queuedAction ? ` · ${t("devices.state.pending")}` : ""}
                             </div>
                           </div>
                         </div>

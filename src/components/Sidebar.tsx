@@ -20,6 +20,8 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { cn } from "../utils";
 import { useApp } from "../context/AppContext";
+import { useOptionalDeviceView } from "../context/DeviceViewContext";
+import { mergeRemoteAgents } from "../lib/remoteAgents";
 import { DeviceSwitcher } from "./DeviceSwitcher";
 import { CreatePresetDialog } from "./CreatePresetDialog";
 import { RenamePresetDialog } from "./RenamePresetDialog";
@@ -50,6 +52,15 @@ export function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
   const { presets, closeSkillDetail, refreshPresets, refreshManagedSkills, projects, refreshProjects, tools, managedSkills, appUpdate } = useApp();
+  const { view: deviceView, devicesPage } = useOptionalDeviceView();
+  const activeRemoteDevice =
+    deviceView !== "local"
+      ? devicesPage?.devices.find((d) => d.id === deviceView) ?? null
+      : null;
+  const remoteAgents = useMemo(
+    () => (activeRemoteDevice ? mergeRemoteAgents(activeRemoteDevice) : []),
+    [activeRemoteDevice]
+  );
   const [showCreate, setShowCreate] = useState(false);
   const [showAddProject, setShowAddProject] = useState(false);
   const [renameTarget, setRenameTarget] = useState<{ id: string; name: string; icon?: string | null; description?: string | null } | null>(null);
@@ -294,7 +305,56 @@ export function Sidebar() {
                   </Link>
                 );
               })()}
-              {orderedTools.length === 0 ? (
+              {activeRemoteDevice ? (
+                remoteAgents.length === 0 ? (
+                  <p className="px-5 py-1.5 text-[12px] text-faint">{t("devices.noKnownAgents")}</p>
+                ) : (
+                  <div className="space-y-0.5" data-testid="sidebar-remote-agents">
+                    {remoteAgents.map((agent) => {
+                      const count = agent.deployedSkills.length;
+                      const isActive = location.pathname === `/global-workspace/${agent.key}`;
+                      return (
+                        <button
+                          key={agent.key}
+                          type="button"
+                          data-testid={`sidebar-remote-agent-${agent.key}`}
+                          onClick={() => navigate(`/global-workspace/${agent.key}`)}
+                          className={cn(
+                            "group flex w-full items-center gap-2 rounded-md px-2.5 py-[7px] text-left text-[14px] leading-5 transition-colors outline-none",
+                            isActive
+                              ? "bg-surface-active font-medium text-primary"
+                              : "text-tertiary hover:bg-surface-hover hover:text-secondary"
+                          )}
+                        >
+                          <AgentIcon
+                            agentKey={agent.key}
+                            displayName={agent.displayName}
+                            className={cn(
+                              "h-[20px] w-[20px] rounded-[4px] border transition-colors",
+                              isActive ? "border-accent/30 bg-accent/10" : "group-hover:border-border"
+                            )}
+                          />
+                          <span className="flex-1 truncate">{agent.displayName}</span>
+                          <span className="ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end">
+                            <span
+                              className={cn(
+                                "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                isActive
+                                  ? "bg-accent-bg text-accent-light"
+                                  : count > 0
+                                    ? "bg-surface-hover text-muted"
+                                    : "bg-surface text-faint"
+                              )}
+                            >
+                              {count}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )
+              ) : orderedTools.length === 0 ? (
                 <p className="px-5 py-1.5 text-[12px] text-faint">{t("globalWorkspace.noAgents")}</p>
               ) : (
                 <DragDropContext onDragEnd={handleToolDragEnd}>
@@ -372,10 +432,12 @@ export function Sidebar() {
             </>
           )}
 
-          {/* Divider */}
-          <div className="mx-0.5 mt-3.5 mb-2.5 border-t border-border-subtle" />
+          {!activeRemoteDevice && (
+            <>
+              {/* Divider */}
+              <div className="mx-0.5 mt-3.5 mb-2.5 border-t border-border-subtle" />
 
-          {/* ── Projects ── */}
+              {/* ── Projects ── */}
           <div className="mb-1.5 px-2.5 flex items-center gap-1">
             <button
               onClick={() => setProjectsOpen((v) => !v)}
@@ -616,6 +678,8 @@ export function Sidebar() {
                 <Plus className="w-3.5 h-3.5" />
                 {t("sidebar.newPreset")}
               </button>
+            </>
+          )}
             </>
           )}
         </div>

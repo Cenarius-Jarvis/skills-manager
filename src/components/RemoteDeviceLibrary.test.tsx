@@ -7,10 +7,12 @@ import type { DeviceWithStatus } from "../lib/tauri";
 
 const mocks = vi.hoisted(() => ({
   devicesCreateSignedInstruction: vi.fn(),
+  devicesGetPage: vi.fn(),
 }));
 
 vi.mock("../lib/tauri", () => ({
   devicesCreateSignedInstruction: mocks.devicesCreateSignedInstruction,
+  devicesGetPage: mocks.devicesGetPage,
 }));
 vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }) }));
@@ -83,6 +85,91 @@ it("shows a fetch failure while keeping the last device report visible", async (
   }
 });
 
+it("includes 0-skill authorized_agents in modal and refreshes immediately in direct mode", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mocks.devicesCreateSignedInstruction.mockResolvedValue({ id: "cmd-direct-1", state: "success" });
+  mocks.devicesGetPage.mockResolvedValue({
+    channel: {
+      configured: false,
+      url_redacted: null,
+      branch: "skills-manager-devices",
+      local_device_id: "dev-win",
+      local_device_name: "win",
+      online_threshold_secs: 900,
+    },
+    devices: [
+      {
+        ...richDevice,
+        authorized_agents: [{ key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" }],
+        direct_connection: {
+          mode: "ssh_tunnel",
+          ssh_host: "E470C",
+          ssh_port: null,
+          remote_port: 17420,
+          base_url: null,
+          has_token: false,
+          insecure_skip_tls_verify: false,
+        },
+      },
+    ],
+    instructions: [],
+  });
+
+  const directDevice: DeviceWithStatus = {
+    ...richDevice,
+    authorized_agents: [
+      { key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" },
+    ],
+    direct_connection: {
+      mode: "ssh_tunnel",
+      ssh_host: "E470C",
+      ssh_port: null,
+      remote_port: 17420,
+      base_url: null,
+      has_token: false,
+      insecure_skip_tls_verify: false,
+    },
+  };
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <RemoteDeviceLibrary device={directDevice} instructions={[]} loading={false} onRefresh={() => {}} />
+      )
+    );
+    expect(host.querySelector('[data-testid="remote-snapshot-notice"]')).toBeNull();
+    expect(host.querySelector('[data-testid="remote-transport-ssh_tunnel"]')).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="assign-agents-btn-alpha-skill"]')?.click();
+    });
+    const dialog = host.querySelector('[data-testid="agent-assignment-dialog"]')!;
+    const hermesSwitch = dialog.querySelector<HTMLButtonElement>('button[role="switch"][title="hermes"]')!;
+    expect(hermesSwitch).not.toBeNull();
+    expect(hermesSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      hermesSwitch.click();
+    });
+    expect(mocks.devicesCreateSignedInstruction).toHaveBeenCalledWith({
+      deviceId: "dev-remote",
+      action: "link-local",
+      skillName: "alpha-skill",
+      agentKey: "hermes",
+    });
+    expect(mocks.devicesGetPage).toHaveBeenCalledOnce();
+    expect(dialog.querySelector('[data-testid="agent-assignment-feedback"]')?.textContent)
+      .toContain("devices.directApplied");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("distinguishes unchecked, clean, and incomplete channel snapshots", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const host = document.createElement("div");
@@ -102,6 +189,91 @@ it("distinguishes unchecked, clean, and incomplete channel snapshots", async () 
     const notice = host.querySelector('[data-testid="remote-snapshot-notice"]');
     expect(notice?.getAttribute("role")).toBe("alert");
     expect(notice?.textContent).toContain("bad device report");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("includes 0-skill authorized_agents in modal and refreshes immediately in direct mode", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mocks.devicesCreateSignedInstruction.mockResolvedValue({ id: "cmd-direct-1", state: "success" });
+  mocks.devicesGetPage.mockResolvedValue({
+    channel: {
+      configured: false,
+      url_redacted: null,
+      branch: "skills-manager-devices",
+      local_device_id: "dev-win",
+      local_device_name: "win",
+      online_threshold_secs: 900,
+    },
+    devices: [
+      {
+        ...richDevice,
+        authorized_agents: [{ key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" }],
+        direct_connection: {
+          mode: "ssh_tunnel",
+          ssh_host: "E470C",
+          ssh_port: null,
+          remote_port: 17420,
+          base_url: null,
+          has_token: false,
+          insecure_skip_tls_verify: false,
+        },
+      },
+    ],
+    instructions: [],
+  });
+
+  const directDevice: DeviceWithStatus = {
+    ...richDevice,
+    authorized_agents: [
+      { key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" },
+    ],
+    direct_connection: {
+      mode: "ssh_tunnel",
+      ssh_host: "E470C",
+      ssh_port: null,
+      remote_port: 17420,
+      base_url: null,
+      has_token: false,
+      insecure_skip_tls_verify: false,
+    },
+  };
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <RemoteDeviceLibrary device={directDevice} instructions={[]} loading={false} onRefresh={() => {}} />
+      )
+    );
+    expect(host.querySelector('[data-testid="remote-snapshot-notice"]')).toBeNull();
+    expect(host.querySelector('[data-testid="remote-transport-ssh_tunnel"]')).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="assign-agents-btn-alpha-skill"]')?.click();
+    });
+    const dialog = host.querySelector('[data-testid="agent-assignment-dialog"]')!;
+    const hermesSwitch = dialog.querySelector<HTMLButtonElement>('button[role="switch"][title="hermes"]')!;
+    expect(hermesSwitch).not.toBeNull();
+    expect(hermesSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      hermesSwitch.click();
+    });
+    expect(mocks.devicesCreateSignedInstruction).toHaveBeenCalledWith({
+      deviceId: "dev-remote",
+      action: "link-local",
+      skillName: "alpha-skill",
+      agentKey: "hermes",
+    });
+    expect(mocks.devicesGetPage).toHaveBeenCalledOnce();
+    expect(dialog.querySelector('[data-testid="agent-assignment-feedback"]')?.textContent)
+      .toContain("devices.directApplied");
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -152,6 +324,91 @@ it("renders card grid by default, supports list toggle, and filters by skill nam
     });
     expect(host.querySelector('[data-testid="remote-skill-card-alpha-skill"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="remote-skill-card-beta-skill"]')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("includes 0-skill authorized_agents in modal and refreshes immediately in direct mode", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mocks.devicesCreateSignedInstruction.mockResolvedValue({ id: "cmd-direct-1", state: "success" });
+  mocks.devicesGetPage.mockResolvedValue({
+    channel: {
+      configured: false,
+      url_redacted: null,
+      branch: "skills-manager-devices",
+      local_device_id: "dev-win",
+      local_device_name: "win",
+      online_threshold_secs: 900,
+    },
+    devices: [
+      {
+        ...richDevice,
+        authorized_agents: [{ key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" }],
+        direct_connection: {
+          mode: "ssh_tunnel",
+          ssh_host: "E470C",
+          ssh_port: null,
+          remote_port: 17420,
+          base_url: null,
+          has_token: false,
+          insecure_skip_tls_verify: false,
+        },
+      },
+    ],
+    instructions: [],
+  });
+
+  const directDevice: DeviceWithStatus = {
+    ...richDevice,
+    authorized_agents: [
+      { key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" },
+    ],
+    direct_connection: {
+      mode: "ssh_tunnel",
+      ssh_host: "E470C",
+      ssh_port: null,
+      remote_port: 17420,
+      base_url: null,
+      has_token: false,
+      insecure_skip_tls_verify: false,
+    },
+  };
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <RemoteDeviceLibrary device={directDevice} instructions={[]} loading={false} onRefresh={() => {}} />
+      )
+    );
+    expect(host.querySelector('[data-testid="remote-snapshot-notice"]')).toBeNull();
+    expect(host.querySelector('[data-testid="remote-transport-ssh_tunnel"]')).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="assign-agents-btn-alpha-skill"]')?.click();
+    });
+    const dialog = host.querySelector('[data-testid="agent-assignment-dialog"]')!;
+    const hermesSwitch = dialog.querySelector<HTMLButtonElement>('button[role="switch"][title="hermes"]')!;
+    expect(hermesSwitch).not.toBeNull();
+    expect(hermesSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      hermesSwitch.click();
+    });
+    expect(mocks.devicesCreateSignedInstruction).toHaveBeenCalledWith({
+      deviceId: "dev-remote",
+      action: "link-local",
+      skillName: "alpha-skill",
+      agentKey: "hermes",
+    });
+    expect(mocks.devicesGetPage).toHaveBeenCalledOnce();
+    expect(dialog.querySelector('[data-testid="agent-assignment-feedback"]')?.textContent)
+      .toContain("devices.directApplied");
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -227,6 +484,91 @@ it("publishes signed link-local and remove instructions when toggling agents", a
     });
     expect(dialog!.querySelector('[data-testid="agent-assignment-error"]')?.textContent)
       .toContain("Device channel is not configured");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("includes 0-skill authorized_agents in modal and refreshes immediately in direct mode", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mocks.devicesCreateSignedInstruction.mockResolvedValue({ id: "cmd-direct-1", state: "success" });
+  mocks.devicesGetPage.mockResolvedValue({
+    channel: {
+      configured: false,
+      url_redacted: null,
+      branch: "skills-manager-devices",
+      local_device_id: "dev-win",
+      local_device_name: "win",
+      online_threshold_secs: 900,
+    },
+    devices: [
+      {
+        ...richDevice,
+        authorized_agents: [{ key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" }],
+        direct_connection: {
+          mode: "ssh_tunnel",
+          ssh_host: "E470C",
+          ssh_port: null,
+          remote_port: 17420,
+          base_url: null,
+          has_token: false,
+          insecure_skip_tls_verify: false,
+        },
+      },
+    ],
+    instructions: [],
+  });
+
+  const directDevice: DeviceWithStatus = {
+    ...richDevice,
+    authorized_agents: [
+      { key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" },
+    ],
+    direct_connection: {
+      mode: "ssh_tunnel",
+      ssh_host: "E470C",
+      ssh_port: null,
+      remote_port: 17420,
+      base_url: null,
+      has_token: false,
+      insecure_skip_tls_verify: false,
+    },
+  };
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <RemoteDeviceLibrary device={directDevice} instructions={[]} loading={false} onRefresh={() => {}} />
+      )
+    );
+    expect(host.querySelector('[data-testid="remote-snapshot-notice"]')).toBeNull();
+    expect(host.querySelector('[data-testid="remote-transport-ssh_tunnel"]')).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="assign-agents-btn-alpha-skill"]')?.click();
+    });
+    const dialog = host.querySelector('[data-testid="agent-assignment-dialog"]')!;
+    const hermesSwitch = dialog.querySelector<HTMLButtonElement>('button[role="switch"][title="hermes"]')!;
+    expect(hermesSwitch).not.toBeNull();
+    expect(hermesSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      hermesSwitch.click();
+    });
+    expect(mocks.devicesCreateSignedInstruction).toHaveBeenCalledWith({
+      deviceId: "dev-remote",
+      action: "link-local",
+      skillName: "alpha-skill",
+      agentKey: "hermes",
+    });
+    expect(mocks.devicesGetPage).toHaveBeenCalledOnce();
+    expect(dialog.querySelector('[data-testid="agent-assignment-feedback"]')?.textContent)
+      .toContain("devices.directApplied");
   } finally {
     await act(async () => root.unmount());
     host.remove();

@@ -51,11 +51,24 @@ pub(crate) fn remember_publication(
 }
 
 pub(crate) fn published_requests(store: &SkillStore) -> Result<Vec<DeviceInstructionRow>> {
-    let Some(url) = devices::channel_url(store) else { return Ok(Vec::new()); };
-    let scope = channel_scope(&url, &devices::channel_branch(store));
+    let scope = devices::channel_url(store)
+        .map(|url| channel_scope(&url, &devices::channel_branch(store)));
     let mut result = Vec::new();
     for row in store.get_device_instructions(None)? {
-        if store.get_setting(&request_key(&row.id))?.as_deref() == Some(scope.as_str()) {
+        let is_channel_match = scope.as_deref().is_some_and(|s| {
+            store
+                .get_setting(&request_key(&row.id))
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(s)
+        });
+        let is_direct_match = store
+            .get_setting(&format!("device.direct-request.v1.{}", row.id))
+            .ok()
+            .flatten()
+            .is_some();
+        if is_channel_match || is_direct_match {
             result.push(row);
         }
     }

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { Check, ChevronDown, Monitor, Settings2 } from "lucide-react";
 import { cn } from "../utils";
+import { useOptionalApp } from "../context/AppContext";
 import { useDeviceView } from "../context/DeviceViewContext";
 
 /** Sidebar-top context switcher: pick which machine the library-facing UI
@@ -15,6 +16,8 @@ export function DeviceSwitcher() {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
+  const location = useLocation();
+  const app = useOptionalApp();
 
   useEffect(() => {
     if (!open) return;
@@ -80,6 +83,15 @@ export function DeviceSwitcher() {
             onClick={() => {
               setView("local");
               setOpen(false);
+              if (location.pathname.startsWith("/global-workspace/")) {
+                const key = location.pathname.slice("/global-workspace/".length);
+                const existsLocally =
+                  app?.tools.some((tool) => tool.installed && tool.enabled && tool.key === key) ??
+                  false;
+                if (!existsLocally) {
+                  navigate("/global-workspace");
+                }
+              }
             }}
             className={cn(
               "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors",
@@ -105,6 +117,12 @@ export function DeviceSwitcher() {
               onClick={() => {
                 setView(device.id);
                 setOpen(false);
+                if (
+                  location.pathname.startsWith("/project/") ||
+                  location.pathname.startsWith("/preset/")
+                ) {
+                  navigate("/my-skills");
+                }
               }}
               className={cn(
                 "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors",

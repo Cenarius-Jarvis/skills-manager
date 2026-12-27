@@ -8,12 +8,14 @@ use std::time::Duration;
 use tauri::State;
 
 use crate::core::audit_log::AuditDraft;
+use crate::core::device_direct;
 use crate::core::device_envelope::MessageKind;
 use crate::core::device_identity;
 use crate::core::devices::{self, DeviceInstruction, DeviceInstructionRow, DeviceManifest};
 use crate::core::signed_channel;
 use crate::core::error::AppError;
 use crate::core::skill_store::SkillStore;
+use crate::core::ssh_tunnel::SshTunnelManager;
 
 const PUBLISH_ATTEMPTS: u32 = 3;
 const DEFAULT_INSTRUCTION_TTL_SECS: i64 = 7 * 24 * 3600;
@@ -43,6 +45,9 @@ pub struct DeviceWithStatus {
     pub skill_records: Vec<devices::DeviceSkillRecordRow>,
     /// Independently reported central library, not an Agent deployment list.
     pub library: devices::DeviceLibraryView,
+    pub authorized_agents: Vec<device_direct::RemoteAgentInfo>,
+    pub direct_connection: device_direct::DirectConnectionView,
+    pub skill_descriptions: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,6 +113,12 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             store.get_device_skill_records(Some(&row.id)).map_err(|e| AppError::db(e))?
         } else { Vec::new() };
         let library = devices::library_view(store, &row.id).map_err(|e| AppError::db(e))?;
+        let authorized_agents =
+            device_direct::get_known_agents(store, &row.id).map_err(AppError::db)?;
+        let direct_connection =
+            device_direct::get_direct_view(store, &row.id).map_err(AppError::db)?;
+        let skill_descriptions =
+            device_direct::get_skill_descriptions(store, &row.id).map_err(AppError::db)?;
         let name = if row.name == row.id {
             sources.iter().find(|source| source.device_id.as_deref() == Some(row.id.as_str()))
                 .map(|source| source.name.clone()).unwrap_or(row.name)
@@ -123,6 +134,9 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             online,
             skill_records,
             library,
+            authorized_agents,
+            direct_connection,
+            skill_descriptions,
         });
     }
     let instructions = crate::core::device_receipts::published_requests(store).map_err(AppError::db)?;
@@ -138,21 +152,65 @@ pub fn get_page_internal(store: &SkillStore) -> Result<DevicesPage, AppError> {
     build_page(store)
 }
 
-/// Fetches the channel and rebuilds the DB projection, then returns the fresh
-/// page. Purely additive on the DB side: a failed or partial import is
-/// repaired by the next refresh, never by the user.
+/// Fetches the channel (and/or any direct-connected devices) and rebuilds the
+/// DB projection, then returns the fresh page. Purely additive on the DB side:
+/// a failed or partial import is repaired by the next refresh, never by the user.
 pub fn refresh_channel_internal(store: &SkillStore) -> Result<DevicesPage, AppError> {
-    let url = devices::channel_url(store).ok_or_else(|| {
-        AppError::invalid_input("Device channel is not configured")
-    })?;
-    let branch = devices::channel_branch(store);
-    let snapshot =
-        with_retry(|| devices::fetch_channel_snapshot(&url, &branch)).map_err(git_err)?;
-    page_from_snapshot(store, &snapshot)
+    let tunnels = SshTunnelManager::new();
+    refresh_channel_with_tunnels(store, &tunnels)
+}
+
+fn refresh_channel_with_tunnels(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+) -> Result<DevicesPage, AppError> {
+    let direct_ids = device_direct::list_direct_device_ids(store).map_err(AppError::db)?;
+    let channel_url = devices::channel_url(store);
+
+    if channel_url.is_none() && direct_ids.is_empty() {
+        return Err(AppError::invalid_input("Device channel is not configured"));
+    }
+
+    let mut warnings = Vec::new();
+    if let Some(url) = channel_url {
+        let branch = devices::channel_branch(store);
+        let snapshot =
+            with_retry(|| devices::fetch_channel_snapshot(&url, &branch)).map_err(git_err)?;
+        let summary = devices::import_snapshot(store, &snapshot).map_err(|e| AppError::db(e))?;
+        warnings.extend(summary.warnings);
+
+        for device_id in &direct_ids {
+            if let Err(err) = device_direct::refresh_device_direct(store, tunnels, device_id) {
+                warnings.push(format!("direct refresh {device_id}: {err:#}"));
+            }
+        }
+    } else {
+        let mut successes = 0usize;
+        let mut last_err = None;
+        for device_id in &direct_ids {
+            match device_direct::refresh_device_direct(store, tunnels, device_id) {
+                Ok(_) => successes += 1,
+                Err(err) => {
+                    warnings.push(format!("direct refresh {device_id}: {err:#}"));
+                    last_err = Some(err);
+                }
+            }
+        }
+        if successes == 0 {
+            if let Some(err) = last_err {
+                return Err(AppError::network(err));
+            }
+        }
+    }
+
+    let mut page = build_page(store)?;
+    page.snapshot_warnings = Some(warnings);
+    Ok(page)
 }
 
 /// Preserve warnings from both snapshot parsing and import validation. This
 /// does not claim that an additive local projection is a complete inventory.
+#[cfg(test)]
 fn page_from_snapshot(
     store: &SkillStore,
     snapshot: &devices::ChannelSnapshot,
@@ -359,9 +417,62 @@ pub async fn devices_get_page(
 #[tauri::command]
 pub async fn devices_refresh_channel(
     store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
 ) -> Result<DevicesPage, AppError> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || refresh_channel_internal(&store)).await?
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || refresh_channel_with_tunnels(&store, &tunnels))
+        .await?
+}
+
+#[tauri::command]
+pub async fn devices_set_direct_connection(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    config: device_direct::DirectConnectionConfigInput,
+) -> Result<DevicesPage, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        device_direct::save_direct_config(&store, &tunnels, &device_id, config).map_err(input_err)?;
+        build_page(&store)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_test_direct_connection(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    config: device_direct::DirectConnectionConfigInput,
+) -> Result<device_direct::DirectConnectionTestResult, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        device_direct::test_direct_connection(&store, &tunnels, &device_id, config)
+            .map_err(AppError::network)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_refresh_device_direct(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+) -> Result<DevicesPage, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        device_direct::refresh_device_direct(&store, &tunnels, &device_id)
+            .map_err(AppError::network)?;
+        let mut page = build_page(&store)?;
+        page.snapshot_warnings = Some(Vec::new());
+        Ok(page)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -562,6 +673,7 @@ pub(crate) fn publish_prepared_signed_instruction(
 #[allow(clippy::too_many_arguments)]
 pub async fn devices_create_signed_instruction(
     store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
     device_id: String,
     action: String,
     skill_url: Option<String>,
@@ -572,7 +684,23 @@ pub async fn devices_create_signed_instruction(
     ttl_secs: Option<i64>,
 ) -> Result<DeviceInstructionRow, AppError> {
     let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if device_direct::has_direct_connection(&store, &device_id).map_err(AppError::db)? {
+            return device_direct::execute_direct_command(
+                &store,
+                &tunnels,
+                &device_id,
+                &action,
+                skill_url.as_deref(),
+                skill_branch.as_deref(),
+                skill_subpath.as_deref(),
+                skill_name.as_deref(),
+                &agent_key,
+                ttl_secs,
+            )
+            .map_err(AppError::network);
+        }
         create_signed_instruction_internal(
             &store,
             &device_id,

@@ -784,6 +784,9 @@ fn teardown_before_exit(app: &tauri::AppHandle) {
             log::error!("Failed to destroy main window while quitting: {err}");
         }
     }
+    if let Some(tunnels) = app.try_state::<Arc<core::ssh_tunnel::SshTunnelManager>>() {
+        tunnels.shutdown_all();
+    }
     // 退出前 auto-backup (§3.4): local commit only, fail-fast on a busy lock,
     // after the window is gone so quitting feels instant.
     if let Some(store) = app.try_state::<Arc<core::skill_store::SkillStore>>() {
@@ -800,11 +803,13 @@ pub fn run() {
     let store_for_setup = store.clone();
 
     let cancel_registry = Arc::new(core::install_cancel::InstallCancelRegistry::new());
+    let tunnel_manager = Arc::new(core::ssh_tunnel::SshTunnelManager::new());
 
     let builder_start = Instant::now();
     tauri::Builder::default()
         .manage(store)
         .manage(cancel_registry)
+        .manage(tunnel_manager)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             restore_main_window(app);
         }))
@@ -1153,6 +1158,9 @@ pub fn run() {
             commands::devices::devices_inspect_local,
             commands::devices::devices_get_page,
             commands::devices::devices_refresh_channel,
+            commands::devices::devices_set_direct_connection,
+            commands::devices::devices_test_direct_connection,
+            commands::devices::devices_refresh_device_direct,
             commands::devices::devices_set_channel_config,
             commands::devices::devices_add_device,
             commands::devices::devices_remove_device,

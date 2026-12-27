@@ -227,19 +227,22 @@ export function MySkills({ preset: viewedPreset = null }: { preset?: Preset | nu
   const [layerMoveSkill, setLayerMoveSkill] = useState<ManagedSkill | null>(null);
   const [layerManageOpen, setLayerManageOpen] = useState(false);
   const [layerSuggestDismissed, setLayerSuggestDismissed] = useState(false);
-  const { view: deviceView, devicesPage, refreshDevices, devicesLoading, devicesError } = useOptionalDeviceView();
+  const { view: deviceView, devicesPage, refreshDevices, refreshDevice, devicesLoading, devicesError } = useOptionalDeviceView();
   const remoteDevice =
     deviceView !== "local"
       ? devicesPage?.devices.find((d) => d.id === deviceView) ?? null
       : null;
+  const remoteHasDirect = Boolean(
+    remoteDevice?.direct_connection && remoteDevice.direct_connection.mode !== "disabled"
+  );
 
   // Switching to a remote device pulls its latest report once (when the
-  // channel is configured). Manual refresh stays available on the page.
+  // channel is configured and direct transport is not already handling it).
   useEffect(() => {
-    if (deviceView !== "local" && devicesPage?.channel.configured) {
+    if (deviceView !== "local" && devicesPage?.channel.configured && !remoteHasDirect) {
       void refreshDevices();
     }
-  }, [deviceView, devicesPage?.channel.configured, refreshDevices]);
+  }, [deviceView, devicesPage?.channel.configured, remoteHasDirect, refreshDevices]);
 
   const [presetSkillOrder, setPresetSkillOrder] = useState<string[]>([]);
 
@@ -1297,7 +1300,13 @@ export function MySkills({ preset: viewedPreset = null }: { preset?: Preset | nu
         loading={devicesLoading}
         error={devicesError}
         snapshotWarnings={devicesPage?.snapshot_warnings}
-        onRefresh={() => void refreshDevices()}
+        onRefresh={() => {
+          if (remoteHasDirect) {
+            void refreshDevice(remoteDevice.id);
+          } else {
+            void refreshDevices();
+          }
+        }}
       />
     );
   }

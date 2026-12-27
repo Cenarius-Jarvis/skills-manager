@@ -1009,6 +1009,45 @@ export interface DeviceLibraryView {
   skills: { id: string; name: string; enabled: boolean }[];
 }
 
+export type DirectTransportMode = "disabled" | "ssh_tunnel" | "http";
+
+export interface DirectConnectionConfigInput {
+  mode: DirectTransportMode;
+  ssh_host?: string | null;
+  ssh_port?: number | null;
+  remote_port: number;
+  base_url?: string | null;
+  bearer_token?: string | null;
+  clear_token?: boolean;
+  insecure_skip_tls_verify: boolean;
+}
+
+export interface DirectConnectionView {
+  mode: DirectTransportMode;
+  ssh_host: string | null;
+  ssh_port: number | null;
+  remote_port: number;
+  base_url: string | null;
+  has_token: boolean;
+  insecure_skip_tls_verify: boolean;
+}
+
+export interface RemoteAgentInfo {
+  key: string;
+  name: string | null;
+  root_path: string | null;
+}
+
+export interface DirectConnectionTestResult {
+  ok: boolean;
+  latency_ms: number;
+  device_id: string;
+  device_name: string;
+  platform: string;
+  executor_version: string;
+  device_id_matches: boolean;
+}
+
 export interface DeviceWithStatus {
   id: string;
   name: string;
@@ -1018,6 +1057,9 @@ export interface DeviceWithStatus {
   online: boolean;
   skill_records: DeviceSkillRecord[];
   library?: DeviceLibraryView;
+  authorized_agents?: RemoteAgentInfo[];
+  direct_connection?: DirectConnectionView;
+  skill_descriptions?: Record<string, string>;
 }
 
 export interface DeviceChannelStatus {
@@ -1046,9 +1088,22 @@ export interface DeviceRow {
 
 export const devicesGetPage = () => invoke<DevicesPage>("devices_get_page");
 
-/** Fetches the control channel and rebuilds the local projection. */
+/** Fetches the control channel (and any direct-connected devices) and rebuilds the local projection. */
 export const devicesRefreshChannel = () =>
   invoke<DevicesPage>("devices_refresh_channel");
+
+export const devicesSetDirectConnection = (
+  deviceId: string,
+  config: DirectConnectionConfigInput,
+) => invoke<DevicesPage>("devices_set_direct_connection", { deviceId, config });
+
+export const devicesTestDirectConnection = (
+  deviceId: string,
+  config: DirectConnectionConfigInput,
+) => invoke<DirectConnectionTestResult>("devices_test_direct_connection", { deviceId, config });
+
+export const devicesRefreshDeviceDirect = (deviceId: string) =>
+  invoke<DevicesPage>("devices_refresh_device_direct", { deviceId });
 
 export const devicesSetChannelConfig = (url: string | null, branch?: string) =>
   invoke<void>("devices_set_channel_config", { url, branch });
