@@ -57,6 +57,7 @@ pub const TASK_STATE_EXPIRED: &str = "expired";
 pub const ACTION_DEPLOY: &str = "deploy";
 pub const ACTION_APPLY_REPOSITORY_EDIT: &str = "apply-repository-edit";
 pub const ACTION_UNDEPLOY: &str = "undeploy";
+pub const ACTION_LINK_LOCAL: &str = "link-local";
 
 const RECEIPT_STATUS_SUCCESS: &str = "success";
 const RECEIPT_STATUS_FAILED: &str = "failed";

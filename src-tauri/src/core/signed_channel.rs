@@ -74,7 +74,10 @@ pub fn validate_signed_command_payload(payload: &SignedCommandPayload) -> Result
         bail!("unsupported signed command schema {}", payload.schema);
     }
     match payload.action.as_str() {
-        devices::ACTION_DEPLOY | devices::ACTION_UNDEPLOY | devices::ACTION_APPLY_REPOSITORY_EDIT => {}
+        devices::ACTION_DEPLOY
+        | devices::ACTION_UNDEPLOY
+        | devices::ACTION_APPLY_REPOSITORY_EDIT
+        | devices::ACTION_LINK_LOCAL => {}
         other => bail!("unsupported signed command action {other:?}"),
     }
     devices::validate_device_id(&payload.issued_by)?;
@@ -98,10 +101,10 @@ pub fn validate_signed_command_payload(payload: &SignedCommandPayload) -> Result
                 bail!("repository edits require a pinned commit");
             }
         }
-        // An undeploy names the skill directly; a URL would be ignored.
-        devices::ACTION_UNDEPLOY => {
+        // An undeploy or link-local names the skill directly; a URL would be ignored.
+        devices::ACTION_UNDEPLOY | devices::ACTION_LINK_LOCAL => {
             if payload.skill_url.is_some() {
-                bail!("undeploy commands must not carry a skill_url");
+                bail!("{} commands must not carry a skill_url", payload.action);
             }
         }
         _ => unreachable!("action validated above"),
@@ -111,6 +114,9 @@ pub fn validate_signed_command_payload(payload: &SignedCommandPayload) -> Result
         (_, Some(name)) => devices::validate_skill_name(name)?,
         (devices::ACTION_UNDEPLOY, None) => {
             bail!("undeploy commands must name a skill");
+        }
+        (devices::ACTION_LINK_LOCAL, None) => {
+            bail!("link-local commands must name a skill");
         }
         _ => {}
     }
@@ -507,6 +513,53 @@ mod tests {
         let mut payload = base;
         payload.schema = 99;
         assert!(validate_signed_command_payload(&payload).is_err());
+    }
+
+    #[test]
+    fn signed_command_link_local_validation_and_round_trip() {
+        let fx = fixture();
+        let valid = SignedCommandPayload {
+            schema: SIGNED_COMMAND_SCHEMA,
+            action: devices::ACTION_LINK_LOCAL.to_string(),
+            skill_url: None,
+            skill_branch: None,
+            skill_subpath: None,
+            skill_commit: None,
+            skill_name: Some("demo-skill".to_string()),
+            agent_key: "codex".to_string(),
+            issued_by: fx.identity.device_id.clone(),
+            issued_by_name: Some("workstation".to_string()),
+            target_device: "dev-target".to_string(),
+        };
+        assert!(validate_signed_command_payload(&valid).is_ok());
+
+        let message = create_signed_command(
+            &fx.identity, "dev-target", &valid, 1000, DEFAULT_COMMAND_TTL_SECS,
+        ).unwrap();
+        let verified = verify_channel_command(
+            &message, &fx.pubkey, &fx.identity.device_id, "dev-target", 2000,
+        ).unwrap();
+        assert_eq!(verified, valid);
+
+        // Missing skill_name is rejected.
+        let mut missing_skill = valid.clone();
+        missing_skill.skill_name = None;
+        assert!(validate_signed_command_payload(&missing_skill).is_err());
+
+        // Carrying skill_url is rejected.
+        let mut with_url = valid.clone();
+        with_url.skill_url = Some("https://example.com/skills.git".to_string());
+        assert!(validate_signed_command_payload(&with_url).is_err());
+
+        // Invalid agent_key is rejected.
+        let mut bad_agent = valid.clone();
+        bad_agent.agent_key = "Bad Agent".to_string();
+        assert!(validate_signed_command_payload(&bad_agent).is_err());
+
+        // Path traversal in skill_name is rejected.
+        let mut bad_skill = valid;
+        bad_skill.skill_name = Some("../escape".to_string());
+        assert!(validate_signed_command_payload(&bad_skill).is_err());
     }
 
     #[test]

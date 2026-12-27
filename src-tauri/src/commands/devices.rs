@@ -459,9 +459,13 @@ fn create_signed_instruction_internal(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
+    let normalized_action = match action.trim() {
+        "remove" => devices::ACTION_UNDEPLOY,
+        other => other,
+    };
     // Pin the exact revision the operator is publishing: resolve the
     // source's current head now, and the device refuses any other commit.
-    let skill_commit = match action.trim() {
+    let skill_commit = match normalized_action {
         devices::ACTION_DEPLOY => {
             let url = skill_url.map(|u| u.trim()).filter(|u| !u.is_empty()).ok_or_else(|| {
                 AppError::invalid_input("deploy requires a skill repository URL")
@@ -474,7 +478,7 @@ fn create_signed_instruction_internal(
     };
     let payload = signed_channel::SignedCommandPayload {
         schema: signed_channel::SIGNED_COMMAND_SCHEMA,
-        action: action.trim().to_string(),
+        action: normalized_action.to_string(),
         skill_url: trim(skill_url),
         skill_branch: trim(skill_branch),
         skill_subpath: trim(skill_subpath),
@@ -783,5 +787,66 @@ mod snapshot_warning_tests {
         assert!(!page.devices[0].online);
         assert!(page.devices[0].last_seen_at.is_none());
         assert!(page.devices[0].skill_records.is_empty());
+    }
+
+    #[test]
+    fn signed_instruction_supports_link_local_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SkillStore::new(&dir.path().join("test.db")).unwrap();
+        let remote = dir.path().join("channel.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&remote)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let url = remote.to_string_lossy().to_string();
+        let branch = "skills-manager-devices";
+        store.set_setting(devices::SETTING_DEVICE_CHANNEL_URL, &url).unwrap();
+        store.set_setting(devices::SETTING_DEVICE_CHANNEL_BRANCH, branch).unwrap();
+        store.upsert_device(&devices::DeviceRow {
+            id: "dev-remote".to_string(),
+            name: "remote".to_string(),
+            platform: None,
+            created_at: 1,
+            last_seen_at: None,
+            last_state_commit: None,
+        }).unwrap();
+
+        let link_row = create_signed_instruction_internal(
+            &store,
+            "dev-remote",
+            "link-local",
+            None,
+            None,
+            None,
+            Some("demo-skill"),
+            "codex",
+            None,
+        )
+        .unwrap();
+        assert_eq!(link_row.action, devices::ACTION_LINK_LOCAL);
+        assert!(link_row.skill_url.is_none());
+        assert!(link_row.instruction_commit.is_some());
+
+        let remove_row = create_signed_instruction_internal(
+            &store,
+            "dev-remote",
+            "remove",
+            None,
+            None,
+            None,
+            Some("demo-skill"),
+            "codex",
+            None,
+        )
+        .unwrap();
+        assert_eq!(remove_row.action, devices::ACTION_UNDEPLOY);
+        assert!(remove_row.skill_url.is_none());
+        assert!(remove_row.instruction_commit.is_some());
+
+        let commands = signed_channel::fetch_signed_commands(&url, branch, "dev-remote").unwrap();
+        assert_eq!(commands.len(), 2);
     }
 }

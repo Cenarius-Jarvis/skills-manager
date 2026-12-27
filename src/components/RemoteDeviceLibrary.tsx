@@ -1,21 +1,45 @@
-import { useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Loader2, RefreshCw, Monitor } from "lucide-react";
-import { cn } from "../utils";
+import {
+  LayoutGrid,
+  List,
+  Loader2,
+  Monitor,
+  Plus,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import * as api from "../lib/tauri";
 import type { DeviceInstructionRow, DeviceWithStatus } from "../lib/tauri";
+import { hasAgentIcon } from "../lib/agentIcons";
+import { cn } from "../utils";
 import { StateBadge } from "../views/Devices";
+import { AgentIcon } from "./AgentIcon";
 import { RemoteSkillWorkspace } from "./RemoteSkillWorkspace";
+import { ToggleSwitch } from "./ToggleSwitch";
+
+const AGENT_KEY_PATTERN = /^[a-z0-9_-]{1,64}$/;
 
 function formatTimestamp(ts: number | null, locale: string): string {
   if (!ts) return "";
   return new Date(ts * 1000).toLocaleString(locale);
 }
 
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === "object" && err !== null && "message" in err) {
+    const msg = (err as { message: unknown }).message;
+    if (typeof msg === "string" && msg) return msg;
+  }
+  return String(err);
+}
+
 /** The remote-device form of the library page: what the device last
- * reported about its own agents, plus its deployment requests and
- * outcomes. Strictly read-only — "deployed" appears only when the device
- * itself reported it (docs/devices.md). */
+ * reported about its own central library and agents, plus signed
+ * link-local / remove assignment controls and deployment receipts. */
 export function RemoteDeviceLibrary({
   device,
   instructions,
@@ -34,17 +58,158 @@ export function RemoteDeviceLibrary({
   const { t, i18n } = useTranslation();
   const locale = i18n.language;
   const navigate = useNavigate();
+
+  const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [search, setSearch] = useState("");
+  const [assigningSkillName, setAssigningSkillName] = useState<string | null>(null);
+  const [customAgent, setCustomAgent] = useState("");
+  const [busyAgent, setBusyAgent] = useState<string | null>(null);
+  const [queuedActions, setQueuedActions] = useState<Record<string, "link-local" | "remove">>({});
+  const [assignFeedback, setAssignFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+
   const deviceInstructions = instructions.filter((inst) => inst.device_id === device.id);
-  const waiting = deviceInstructions.some((inst) => inst.state === "pending" || inst.state === "executing");
+  const waiting = deviceInstructions.some(
+    (inst) => inst.state === "pending" || inst.state === "executing"
+  );
+
   useEffect(() => {
     if (!waiting || loading) return;
     const timer = window.setTimeout(onRefresh, 30_000);
     return () => window.clearTimeout(timer);
   }, [waiting, loading, onRefresh]);
 
+  useEffect(() => {
+    setAssigningSkillName(null);
+    setCustomAgent("");
+    setAssignFeedback(null);
+    setBusyAgent(null);
+    setQueuedActions({});
+  }, [device.id]);
+
+  useEffect(() => {
+    if (!assigningSkillName) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busyAgent) {
+        setAssigningSkillName(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [assigningSkillName, busyAgent]);
+
+  const knownAgents = useMemo(() => {
+    const set = new Set<string>();
+    for (const record of device.skill_records) {
+      set.add(record.agent_key);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [device.skill_records]);
+
+  const deployedAgentsBySkill = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const record of device.skill_records) {
+      const list = map.get(record.skill_name) ?? [];
+      if (!list.includes(record.agent_key)) {
+        list.push(record.agent_key);
+      }
+      map.set(record.skill_name, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.localeCompare(b));
+    }
+    return map;
+  }, [device.skill_records]);
+
+  const librarySkills = useMemo(() => device.library?.skills ?? [], [device.library]);
+  const normalizedQuery = search.trim().toLowerCase();
+  const filteredSkills = useMemo(() => {
+    if (!normalizedQuery) return librarySkills;
+    return librarySkills.filter((skill) => {
+      if (skill.name.toLowerCase().includes(normalizedQuery)) return true;
+      const agents = deployedAgentsBySkill.get(skill.name) ?? [];
+      return agents.some((agentKey) => agentKey.toLowerCase().includes(normalizedQuery));
+    });
+  }, [librarySkills, deployedAgentsBySkill, normalizedQuery]);
+
+  const openAssignmentModal = (skillName: string) => {
+    setAssigningSkillName(skillName);
+    setCustomAgent("");
+    setAssignFeedback(null);
+  };
+
+  const publishAssignment = async (
+    skillName: string,
+    agentKey: string,
+    assign: boolean
+  ) => {
+    const trimmedAgent = agentKey.trim();
+    if (!AGENT_KEY_PATTERN.test(trimmedAgent)) {
+      setAssignFeedback({ kind: "error", text: t("devices.invalidAgentKey") });
+      return;
+    }
+    const action = assign ? "link-local" : "remove";
+    setBusyAgent(trimmedAgent);
+    setAssignFeedback(null);
+    try {
+      await api.devicesCreateSignedInstruction({
+        deviceId: device.id,
+        action,
+        skillName,
+        agentKey: trimmedAgent,
+      });
+      setQueuedActions((prev) => ({
+        ...prev,
+        [`${skillName}:${trimmedAgent}`]: action,
+      }));
+      setAssignFeedback({
+        kind: "success",
+        text: t("devices.instructionQueued", { agent: trimmedAgent }),
+      });
+      if (assign && customAgent.trim() === trimmedAgent) {
+        setCustomAgent("");
+      }
+    } catch (err) {
+      setAssignFeedback({ kind: "error", text: errorMessage(err) });
+    } finally {
+      setBusyAgent(null);
+    }
+  };
+
+  const modalAssignedAgents = useMemo(() => {
+    if (!assigningSkillName) return new Set<string>();
+    return new Set(deployedAgentsBySkill.get(assigningSkillName) ?? []);
+  }, [assigningSkillName, deployedAgentsBySkill]);
+
+  const renderAgentBadges = (skillName: string) => {
+    const agents = deployedAgentsBySkill.get(skillName) ?? [];
+    if (agents.length === 0) return null;
+    return (
+      <div className="flex flex-wrap items-center justify-end gap-1" data-testid={`skill-agents-${skillName}`}>
+        {agents.map((agentKey) => (
+          <span
+            key={agentKey}
+            title={agentKey}
+            className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-hover px-2 py-0.5 text-[11px] font-medium text-secondary"
+          >
+            {hasAgentIcon(agentKey) && (
+              <AgentIcon
+                agentKey={agentKey}
+                className="h-3.5 w-3.5 rounded-md border-0 bg-transparent"
+              />
+            )}
+            <span>{agentKey}</span>
+          </span>
+        ))}
+      </div>
+    );
+  };
+
   return (
     <div className="app-page" data-testid="remote-library">
-      <div className="app-page-header">
+      <div className="app-page-header flex items-center justify-between gap-3">
         <div>
           <h1 className="app-page-title">
             {t("mySkills.remoteTitle", { name: device.name })}
@@ -63,25 +228,45 @@ export function RemoteDeviceLibrary({
         </button>
       </div>
 
-      <RemoteSkillWorkspace key={device.id} device={device} onConfigure={() => navigate("/devices")} onQueued={onRefresh} />
+      <RemoteSkillWorkspace
+        key={device.id}
+        device={device}
+        onConfigure={() => navigate("/devices")}
+        onQueued={onRefresh}
+      />
 
       {error && (
-        <div role="alert" className="rounded-xl border border-red-500/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-600 dark:text-red-400">
+        <div
+          role="alert"
+          className="rounded-xl border border-red-500/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-600 dark:text-red-400"
+        >
           {t("devices.refresh")}: {error}
         </div>
       )}
 
-      <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-700 dark:text-amber-300"
-        role={snapshotWarnings?.length ? "alert" : "status"} data-testid="remote-snapshot-notice">
+      <div
+        className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-700 dark:text-amber-300"
+        role={snapshotWarnings?.length ? "alert" : "status"}
+        data-testid="remote-snapshot-notice"
+      >
         <p>{t("devices.cachedProjectionNotice")}</p>
-        <p className="mt-1" data-testid="remote-report-authenticity">{t("devices.reportUnauthenticated")}</p>
-        {snapshotWarnings == null ? <p className="mt-1">{t("devices.channelNotChecked")}</p> :
-          snapshotWarnings.length > 0 ? <>
+        <p className="mt-1" data-testid="remote-report-authenticity">
+          {t("devices.reportUnauthenticated")}
+        </p>
+        {snapshotWarnings == null ? (
+          <p className="mt-1">{t("devices.channelNotChecked")}</p>
+        ) : snapshotWarnings.length > 0 ? (
+          <>
             <p className="mt-1 font-medium">{t("devices.channelIncomplete")}</p>
             <ul className="mt-1 list-inside list-disc">
-              {snapshotWarnings.map((warning, index) => <li key={index}>{warning}</li>)}
+              {snapshotWarnings.map((warning, index) => (
+                <li key={index}>{warning}</li>
+              ))}
             </ul>
-          </> : <p className="mt-1">{t("devices.channelNoWarnings")}</p>}
+          </>
+        ) : (
+          <p className="mt-1">{t("devices.channelNoWarnings")}</p>
+        )}
       </div>
 
       <div className="app-panel p-4" data-testid={`remote-device-${device.id}`}>
@@ -109,29 +294,209 @@ export function RemoteDeviceLibrary({
           </span>
         </div>
 
-        <section className="mt-4 rounded-lg border border-border-subtle p-3" data-testid="remote-central-library">
-          <h2 className="app-section-title">{t("devices.libraryTitle")}</h2>
-          <p className="text-[12px] text-muted">{t("devices.libraryMetadataNotice")}</p>
-          <p className="mt-2 text-[12px] text-muted" role="status" data-testid="remote-library-state">
-            {t(`devices.libraryState.${device.library?.state ?? "missing"}`)}
-            {device.library?.reported_at
-              ? ` · ${t("devices.libraryLastReport", { time: formatTimestamp(device.library.reported_at, locale) })}`
-              : ""}
-          </p>
-          {device.library?.reported_at && device.library.skills.length === 0 && (
-            <p className="mt-2 text-[13px] text-muted">{t("devices.libraryEmpty")}</p>
+        <section className="mt-4" data-testid="remote-central-library">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <h2 className="app-section-title">{t("devices.libraryTitle")}</h2>
+              <p className="mt-1 text-[12px] text-muted">{t("devices.libraryMetadataNotice")}</p>
+            </div>
+            <p className="text-[12px] text-muted" role="status" data-testid="remote-library-state">
+              {t(`devices.libraryState.${device.library?.state ?? "missing"}`)}
+              {device.library?.reported_at
+                ? ` · ${t("devices.libraryLastReport", { time: formatTimestamp(device.library.reported_at, locale) })}`
+                : ""}
+            </p>
+          </div>
+
+          {librarySkills.length > 0 && (
+            <div className="app-toolbar mt-3">
+              <div className="relative w-full min-w-[200px] max-w-[300px]">
+                <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t("devices.remoteSearchPlaceholder")}
+                  aria-label={t("devices.remoteSearchPlaceholder")}
+                  data-testid="remote-library-search"
+                  className="app-input w-full pl-9 font-medium"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                />
+              </div>
+
+              <div className="app-segmented app-toolbar-segmented shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setViewMode("grid")}
+                  aria-pressed={viewMode === "grid"}
+                  aria-label={t("devices.viewGrid")}
+                  title={t("devices.viewGrid")}
+                  data-testid="remote-view-grid"
+                  className={cn(
+                    "rounded-md p-2 transition-colors outline-none",
+                    viewMode === "grid"
+                      ? "bg-surface-active text-secondary"
+                      : "text-muted hover:text-tertiary"
+                  )}
+                >
+                  <LayoutGrid className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("list")}
+                  aria-pressed={viewMode === "list"}
+                  aria-label={t("devices.viewList")}
+                  title={t("devices.viewList")}
+                  data-testid="remote-view-list"
+                  className={cn(
+                    "rounded-md p-2 transition-colors outline-none",
+                    viewMode === "list"
+                      ? "bg-surface-active text-secondary"
+                      : "text-muted hover:text-tertiary"
+                  )}
+                >
+                  <List className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
           )}
-          {!!device.library?.skills.length && (
-            <ul className="mt-2 flex flex-col gap-1 text-[13px]" data-testid="remote-library-skills">
-              {device.library.skills.map((skill) => (
-                <li key={skill.id}>
-                  {skill.name}{!skill.enabled && <span className="ml-2 text-muted">{t("devices.libraryDisabled")}</span>}
-                </li>
-              ))}
-            </ul>
+
+          {device.library?.reported_at && librarySkills.length === 0 && (
+            <p className="mt-3 text-[13px] text-muted">{t("devices.libraryEmpty")}</p>
+          )}
+
+          {librarySkills.length > 0 && filteredSkills.length === 0 && (
+            <div className="mt-3 rounded-xl border border-border-subtle bg-bg-secondary p-4 text-center">
+              <p className="text-[13px] text-muted">{t("mySkills.noMatch")}</p>
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                className="app-button-secondary mt-2"
+              >
+                {t("mySkills.clearFilters")}
+              </button>
+            </div>
+          )}
+
+          {filteredSkills.length > 0 && (
+            <div
+              data-testid="remote-library-skills"
+              className={cn(
+                "mt-3",
+                viewMode === "grid"
+                  ? "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
+                  : "flex flex-col gap-1.5"
+              )}
+            >
+              {filteredSkills.map((skill) => {
+                const assignedAgents = deployedAgentsBySkill.get(skill.name) ?? [];
+                const dotTitle = skill.enabled ? t("mySkills.ready") : t("devices.libraryDisabled");
+
+                if (viewMode === "grid") {
+                  return (
+                    <div
+                      key={skill.id}
+                      data-testid={`remote-skill-card-${skill.name}`}
+                      className="app-panel group flex h-full flex-col shadow-card transition-all hover:border-border hover:shadow-card-hover"
+                    >
+                      <div className="flex items-center gap-2.5 px-3.5 pt-3 pb-2.5">
+                        <span
+                          className={cn(
+                            "h-2 w-2 shrink-0 rounded-full",
+                            skill.enabled
+                              ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
+                              : "bg-surface-active"
+                          )}
+                          title={dotTitle}
+                        />
+                        <h3
+                          className="flex-1 truncate text-[14px] font-semibold text-primary"
+                          title={skill.name}
+                        >
+                          {skill.name}
+                        </h3>
+                        {!skill.enabled && (
+                          <span className="shrink-0 rounded-full bg-surface-active px-2 py-0.5 text-[11px] font-medium text-muted">
+                            {t("devices.libraryDisabled")}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border-faint px-3.5 py-2.5">
+                        <span className="shrink-0 text-[12px] text-muted">
+                          {assignedAgents.length > 0
+                            ? t("mySkills.agentCount", { count: assignedAgents.length })
+                            : t("mySkills.notDeployed")}
+                        </span>
+                        <div className="flex min-w-0 items-center justify-end gap-1.5">
+                          {renderAgentBadges(skill.name)}
+                          <button
+                            type="button"
+                            onClick={() => openAssignmentModal(skill.name)}
+                            data-testid={`assign-agents-btn-${skill.name}`}
+                            aria-label={`${t("devices.assignAgents")} · ${skill.name}`}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border-subtle bg-surface px-2 py-1 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover"
+                          >
+                            <SlidersHorizontal className="h-3 w-3 text-muted" />
+                            <span>{t("devices.assignAgents")}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={skill.id}
+                    data-testid={`remote-skill-row-${skill.name}`}
+                    className="app-panel flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:border-border hover:bg-surface-hover"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        className={cn(
+                          "h-2 w-2 shrink-0 rounded-full",
+                          skill.enabled
+                            ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
+                            : "bg-surface-active"
+                        )}
+                        title={dotTitle}
+                      />
+                      <span
+                        className="truncate text-[14px] font-semibold text-primary"
+                        title={skill.name}
+                      >
+                        {skill.name}
+                      </span>
+                      {!skill.enabled && (
+                        <span className="shrink-0 rounded-full bg-surface-active px-2 py-0.5 text-[11px] font-medium text-muted">
+                          {t("devices.libraryDisabled")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {renderAgentBadges(skill.name)}
+                      <button
+                        type="button"
+                        onClick={() => openAssignmentModal(skill.name)}
+                        data-testid={`assign-agents-btn-${skill.name}`}
+                        aria-label={`${t("devices.assignAgents")} · ${skill.name}`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border-subtle bg-surface px-2 py-1 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover"
+                      >
+                        <SlidersHorizontal className="h-3 w-3 text-muted" />
+                        <span>{t("devices.assignAgents")}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </section>
-        <h2 className="app-section-title mt-4">{t("devices.agentDeployments")}</h2>
+
+        <h2 className="app-section-title mt-6">{t("devices.agentDeployments")}</h2>
         {device.skill_records.length === 0 ? (
           <p className="mt-3 text-[13px] text-muted" data-testid="remote-no-skills">
             {t("devices.currentNoSkillRecords")}
@@ -144,8 +509,8 @@ export function RemoteDeviceLibrary({
                   (acc[record.agent_key] ??= []).push(record);
                   return acc;
                 },
-                {},
-              ),
+                {}
+              )
             ).map(([agentKey, records]) => (
               <div key={agentKey} className="rounded-lg border border-border-subtle px-3 py-2">
                 <div className="text-[12px] font-medium">{agentKey}</div>
@@ -184,7 +549,13 @@ export function RemoteDeviceLibrary({
               >
                 <StateBadge state={inst.state} action={inst.action} />
                 <span className="text-[13px] font-medium">{inst.skill_name ?? inst.id}</span>
-                <span className="app-badge text-[11px]">{t(inst.action === "apply-repository-edit" ? "remoteWorkspace.update" : `devices.action.${inst.action}`)}</span>
+                <span className="app-badge text-[11px]">
+                  {t(
+                    inst.action === "apply-repository-edit"
+                      ? "remoteWorkspace.update"
+                      : `devices.action.${inst.action}`
+                  )}
+                </span>
                 {inst.receipt_detail && (
                   <span className="text-[12px] text-muted">{inst.receipt_detail}</span>
                 )}
@@ -202,6 +573,151 @@ export function RemoteDeviceLibrary({
           </button>
         </div>
       </div>
+
+      {assigningSkillName && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+          onClick={() => {
+            if (!busyAgent) setAssigningSkillName(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="agent-assignment-title"
+            data-testid="agent-assignment-dialog"
+            className="app-panel w-full max-w-md p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="agent-assignment-title" className="text-[14px] font-semibold text-primary">
+                  {t("devices.assignModalTitle", { skill: assigningSkillName })}
+                </h3>
+                <p className="mt-1 text-[12px] text-muted">{t("devices.assignModalHint")}</p>
+              </div>
+              <button
+                type="button"
+                aria-label={t("devices.closeModal")}
+                data-testid="agent-assignment-close"
+                disabled={busyAgent !== null}
+                onClick={() => setAssigningSkillName(null)}
+                className="rounded-md p-1 text-muted transition-colors hover:bg-surface-hover hover:text-primary disabled:opacity-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4">
+              <div className="text-[12px] font-medium text-secondary">
+                {t("devices.knownAgents")}
+              </div>
+              {knownAgents.length === 0 ? (
+                <p className="mt-2 text-[12px] text-muted">{t("devices.noKnownAgents")}</p>
+              ) : (
+                <ul className="mt-2 flex flex-col gap-2" data-testid="agent-assignment-list">
+                  {knownAgents.map((agentKey) => {
+                    const isAssigned = modalAssignedAgents.has(agentKey);
+                    const queuedAction = queuedActions[`${assigningSkillName}:${agentKey}`];
+                    return (
+                      <li
+                        key={agentKey}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-border-subtle px-3 py-2"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <AgentIcon
+                            agentKey={agentKey}
+                            className="h-5 w-5 rounded-md"
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-[13px] font-medium text-primary">
+                              {agentKey}
+                            </div>
+                            <div className="text-[11px] text-muted">
+                              {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
+                              {queuedAction ? ` · ${t("devices.state.pending")}` : ""}
+                            </div>
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={isAssigned}
+                          loading={busyAgent === agentKey}
+                          disabled={busyAgent !== null && busyAgent !== agentKey}
+                          title={agentKey}
+                          onChange={() =>
+                            void publishAssignment(assigningSkillName, agentKey, !isAssigned)
+                          }
+                        />
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+
+            <form
+              className="mt-4 border-t border-border-subtle pt-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (busyAgent || !customAgent.trim()) return;
+                void publishAssignment(assigningSkillName, customAgent, true);
+              }}
+            >
+              <label className="flex flex-col gap-1">
+                <span className="text-[12px] font-medium text-secondary">
+                  {t("devices.otherAgentLabel")}
+                </span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={customAgent}
+                    onChange={(e) => setCustomAgent(e.target.value)}
+                    placeholder={t("devices.otherAgentPlaceholder")}
+                    disabled={busyAgent !== null}
+                    data-testid="custom-agent-input"
+                    className="app-input flex-1 font-mono"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="submit"
+                    disabled={busyAgent !== null || !customAgent.trim()}
+                    data-testid="custom-agent-assign"
+                    className="app-button-primary inline-flex h-10 shrink-0 items-center gap-1.5"
+                  >
+                    {busyAgent && busyAgent === customAgent.trim() ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
+                    {t("devices.assignAction")}
+                  </button>
+                </div>
+              </label>
+            </form>
+
+            {assignFeedback && (
+              <div
+                role={assignFeedback.kind === "error" ? "alert" : "status"}
+                data-testid={
+                  assignFeedback.kind === "error"
+                    ? "agent-assignment-error"
+                    : "agent-assignment-feedback"
+                }
+                className={cn(
+                  "mt-3 rounded-lg border px-3 py-2 text-[12px]",
+                  assignFeedback.kind === "error"
+                    ? "border-red-500/25 bg-red-500/10 text-red-600 dark:text-red-400"
+                    : "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                )}
+              >
+                {assignFeedback.text}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

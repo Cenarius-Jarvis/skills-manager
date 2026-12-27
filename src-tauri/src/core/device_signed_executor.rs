@@ -782,6 +782,122 @@ fn execute_deploy(
     }
 }
 
+/// Link-local: deploy an existing skill from this device's central library
+/// into an authorized agent root without fetching from Git.
+fn execute_link_local(store: &SkillStore, payload: &SignedCommandPayload) -> Result<PathBuf> {
+    let agent_key = payload.agent_key.as_str();
+    let name = payload
+        .skill_name
+        .as_deref()
+        .context("link-local command must name a skill")?;
+    devices::validate_skill_name(name)?;
+
+    let root = authorized_agent_root(store, agent_key)?
+        .context("agent is not authorized on this device")?;
+
+    let _lock = RepoLock::acquire_foreground("signed command link-local")?;
+
+    let skills_root = central_repo::skills_dir();
+    let skills_root_canonical =
+        std::fs::canonicalize(&skills_root).context("central skills directory is unavailable")?;
+
+    let direct_path = skills_root.join(name);
+    let mut existing_skill = store.get_skill_by_central_path(&direct_path.to_string_lossy())?;
+    let candidate_path = match &existing_skill {
+        Some(skill) => PathBuf::from(&skill.central_path),
+        None => {
+            if std::fs::symlink_metadata(&direct_path).is_ok() {
+                direct_path.clone()
+            } else {
+                let matched = store.get_all_skills()?.into_iter().find(|skill| {
+                    Path::new(&skill.central_path)
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        == Some(name)
+                        || skill.name == name
+                });
+                if let Some(skill) = matched {
+                    let path = PathBuf::from(&skill.central_path);
+                    existing_skill = Some(skill);
+                    path
+                } else {
+                    direct_path.clone()
+                }
+            }
+        }
+    };
+
+    let source_meta = std::fs::symlink_metadata(&candidate_path)
+        .with_context(|| format!("skill {name:?} does not exist in central library"))?;
+    if source_meta.file_type().is_symlink() {
+        bail!("skill {name:?} in central library is a symlink; refusing");
+    }
+    if !source_meta.is_dir() {
+        bail!("skill {name:?} in central library is not a directory");
+    }
+    let central = std::fs::canonicalize(&candidate_path)
+        .with_context(|| format!("skill {name:?} in central library is unavailable"))?;
+    if !central.starts_with(&skills_root_canonical) || central == skills_root_canonical {
+        bail!("resolved skill path escapes central skills root");
+    }
+
+    let configured_mode = store.get_setting("sync_mode")?;
+    let mode = sync_engine::sync_mode_for_tool(agent_key, configured_mode.as_deref());
+    std::fs::create_dir_all(&root).context("authorized agent root is unavailable")?;
+    let root_canonical =
+        std::fs::canonicalize(&root).context("authorized agent root is unavailable")?;
+    let target = root_canonical.join(name);
+
+    let hash = content_hash::hash_directory(&central)?;
+    let actual = if mode == sync_engine::SyncMode::Copy
+        && existing_skill.as_ref().is_some_and(|skill| {
+            store
+                .get_targets_for_skill(&skill.id)
+                .ok()
+                .is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row.tool == agent_key
+                            && Path::new(&row.target_path) == target
+                            && row.source_hash.as_deref() == Some(hash.as_str())
+                            && content_hash::hash_directory(&target).ok().as_deref()
+                                == Some(hash.as_str())
+                    })
+                })
+        })
+    {
+        sync_engine::SyncMode::Copy
+    } else {
+        sync_engine::sync_skill(&central, &target, mode, ReplacePolicy::NoClobber)
+            .context("deploying into the agent directory failed")?
+    };
+
+    let deployed_hash = content_hash::hash_directory(&target)?;
+    if deployed_hash != hash {
+        bail!("agent copy does not match the library copy; preserved for inspection");
+    }
+
+    if let Some(skill) = existing_skill {
+        let target_row = SkillTargetRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            skill_id: skill.id.clone(),
+            tool: agent_key.to_string(),
+            target_path: target.to_string_lossy().to_string(),
+            mode: actual.as_str().to_string(),
+            status: "ok".to_string(),
+            synced_at: Some(chrono::Utc::now().timestamp_millis()),
+            last_error: None,
+            source_hash: Some(hash),
+        };
+        store
+            .replace_skill_target(&target_row)
+            .context("recording the deployment failed; target preserved for inspection")?;
+        sync_metadata::write_all_from_db_unlocked(store)
+            .context("publishing skill metadata failed; deployment preserved")?;
+    }
+
+    Ok(target)
+}
+
 /// Undeploy: remove only a managed deployment recorded by a prior signed
 /// deploy, inside the authorized root. Foreign directories are never touched.
 fn execute_undeploy(store: &SkillStore, payload: &SignedCommandPayload) -> Result<PathBuf> {
@@ -1398,6 +1514,7 @@ fn execute_prepared_and_ack(
                         None => execute_deploy(store, payload),
                     },
                     devices::ACTION_UNDEPLOY => execute_undeploy(store, payload),
+                    devices::ACTION_LINK_LOCAL => execute_link_local(store, payload),
                     other => bail!("unsupported action {other:?}"),
                 }) {
             Ok(path) => (devices::TASK_STATE_SUCCESS, None, Some(path.to_string_lossy().to_string())),
@@ -3222,6 +3339,208 @@ mod tests {
             .expect("foreign backup retry outcome");
         assert!(outcome.detail.contains("manual attention required"), "{outcome:#?}");
         assert!(foreign_backup.exists(), "the foreign backup is preserved");
+        let _ = device._dir;
+    }
+
+    fn link_local_payload(manager: &Manager, agent_key: &str, skill_name: &str) -> SignedCommandPayload {
+        SignedCommandPayload {
+            schema: SIGNED_COMMAND_SCHEMA,
+            action: devices::ACTION_LINK_LOCAL.to_string(),
+            skill_url: None,
+            skill_branch: None,
+            skill_subpath: None,
+            skill_commit: None,
+            skill_name: Some(skill_name.to_string()),
+            agent_key: agent_key.to_string(),
+            issued_by: manager.identity.device_id.clone(),
+            issued_by_name: Some("manager".to_string()),
+            target_device: TARGET_DEVICE.to_string(),
+        }
+    }
+
+    fn init_bare_channel(manager_dir: &Path) -> String {
+        let channel = manager_dir.join("channel.git");
+        let channel_arg = channel.to_string_lossy().to_string();
+        git(&manager_dir.to_path_buf(), &["init", "--bare", channel_arg.as_str()]);
+        channel_arg
+    }
+
+    #[test]
+    fn link_local_creates_symlink_records_target_and_publishes_signed_receipt() {
+        let _guard = central_repo::test_base_dir_lock();
+        let manager = manager_fixture();
+        let device = device_fixture();
+        let _override = OverrideGuard::set(&device.base);
+        authorize_agent(&device.store, "codex", &device.agent_root).unwrap();
+        let channel_url = init_bare_channel(manager._dir.path());
+        pair(&device, &manager);
+
+        let library_skill = central_repo::skills_dir().join("demo-skill");
+        std::fs::create_dir_all(&library_skill).unwrap();
+        std::fs::write(library_skill.join("SKILL.md"), "# demo-skill\n").unwrap();
+        let hash = content_hash::hash_directory(&library_skill).unwrap();
+        device.store.insert_skill(&SkillRecord {
+            id: "skill-demo".to_string(),
+            name: "demo-skill".to_string(),
+            description: None,
+            source_type: "git".to_string(),
+            source_ref: Some("https://example.com/skills.git".to_string()),
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: library_skill.to_string_lossy().to_string(),
+            content_hash: Some(hash.clone()),
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "up_to_date".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        }).unwrap();
+
+        let payload = link_local_payload(&manager, "codex", "demo-skill");
+        let cmd_id = publish_command(&manager, &channel_url, &payload);
+        let config = SignedExecutorConfig::new(
+            channel_url.clone(), BRANCH.to_string(), TARGET_DEVICE.to_string(),
+        );
+        let report = run_signed_once(&device.store, &config).unwrap();
+        assert_eq!(report.executed, 1, "{report:#?}");
+        assert_eq!(report.receipts_published, 1, "{report:#?}");
+
+        let target = device.agent_root.join("demo-skill");
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert!(meta.file_type().is_symlink(), "target should be a symlink/junction");
+        assert_eq!(std::fs::read_to_string(target.join("SKILL.md")).unwrap(), "# demo-skill\n");
+
+        let targets = device.store.get_targets_for_skill("skill-demo").unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].tool, "codex");
+        assert_eq!(targets[0].source_hash.as_deref(), Some(hash.as_str()));
+
+        let receipts = signed_channel::fetch_signed_receipts(&channel_url, BRANCH, TARGET_DEVICE).unwrap();
+        assert_eq!(receipts.len(), 1);
+        let receipt = verify_receipt(&receipts[0], &device.pubkey);
+        assert_eq!(receipt.instruction_id, cmd_id);
+        assert_eq!(receipt.status, RECEIPT_STATUS_SUCCESS);
+
+        // Idempotent when already linked to the same source.
+        let cmd_id_2 = publish_command(&manager, &channel_url, &payload);
+        let report2 = run_signed_once(&device.store, &config).unwrap();
+        assert_eq!(report2.executed, 1, "{report2:#?}");
+        assert_eq!(device.store.get_targets_for_skill("skill-demo").unwrap().len(), 1);
+        let receipts2 = signed_channel::fetch_signed_receipts(&channel_url, BRANCH, TARGET_DEVICE).unwrap();
+        assert!(receipts2.iter().any(|r| {
+            let p = verify_receipt(r, &device.pubkey);
+            p.instruction_id == cmd_id_2 && p.status == RECEIPT_STATUS_SUCCESS
+        }));
+        let _ = device._dir;
+    }
+
+    #[test]
+    fn link_local_rejects_unauthorized_agent_with_signed_receipt() {
+        let _guard = central_repo::test_base_dir_lock();
+        let manager = manager_fixture();
+        let device = device_fixture();
+        let _override = OverrideGuard::set(&device.base);
+        authorize_agent(&device.store, "codex", &device.agent_root).unwrap();
+        let channel_url = init_bare_channel(manager._dir.path());
+        pair(&device, &manager);
+
+        let library_skill = central_repo::skills_dir().join("demo-skill");
+        std::fs::create_dir_all(&library_skill).unwrap();
+        std::fs::write(library_skill.join("SKILL.md"), "# demo-skill\n").unwrap();
+
+        let payload = link_local_payload(&manager, "other-agent", "demo-skill");
+        let cmd_id = publish_command(&manager, &channel_url, &payload);
+        let config = SignedExecutorConfig::new(
+            channel_url.clone(), BRANCH.to_string(), TARGET_DEVICE.to_string(),
+        );
+        let report = run_signed_once(&device.store, &config).unwrap();
+        assert_eq!(report.rejected, 1, "{report:#?}");
+
+        let receipts = signed_channel::fetch_signed_receipts(&channel_url, BRANCH, TARGET_DEVICE).unwrap();
+        assert_eq!(receipts.len(), 1);
+        let receipt = verify_receipt(&receipts[0], &device.pubkey);
+        assert_eq!(receipt.instruction_id, cmd_id);
+        assert_eq!(receipt.status, RECEIPT_STATUS_REJECTED);
+        assert!(receipt.reason.as_deref().unwrap_or("").contains("not authorized"));
+        let _ = device._dir;
+    }
+
+    #[test]
+    fn link_local_fails_for_missing_skill_and_unmanaged_conflict() {
+        let _guard = central_repo::test_base_dir_lock();
+        let manager = manager_fixture();
+        let device = device_fixture();
+        let _override = OverrideGuard::set(&device.base);
+        authorize_agent(&device.store, "codex", &device.agent_root).unwrap();
+        let channel_url = init_bare_channel(manager._dir.path());
+        pair(&device, &manager);
+
+        std::fs::create_dir_all(central_repo::skills_dir()).unwrap();
+        let config = SignedExecutorConfig::new(
+            channel_url.clone(), BRANCH.to_string(), TARGET_DEVICE.to_string(),
+        );
+
+        let missing_payload = link_local_payload(&manager, "codex", "nonexistent-skill");
+        let missing_id = publish_command(&manager, &channel_url, &missing_payload);
+        let report = run_signed_once(&device.store, &config).unwrap();
+        assert_eq!(report.failed, 1, "{report:#?}");
+        assert!(!device.agent_root.join("nonexistent-skill").exists());
+        let receipts = signed_channel::fetch_signed_receipts(&channel_url, BRANCH, TARGET_DEVICE).unwrap();
+        let receipt = receipts.iter().map(|r| verify_receipt(r, &device.pubkey))
+            .find(|r| r.instruction_id == missing_id).unwrap();
+        assert_eq!(receipt.status, RECEIPT_STATUS_FAILED);
+
+        // Unmanaged conflicting directory in agent_root must not be overwritten.
+        let conflict_skill = central_repo::skills_dir().join("conflict-skill");
+        std::fs::create_dir_all(&conflict_skill).unwrap();
+        std::fs::write(conflict_skill.join("SKILL.md"), "# central\n").unwrap();
+        let unmanaged = device.agent_root.join("conflict-skill");
+        std::fs::create_dir_all(&unmanaged).unwrap();
+        std::fs::write(unmanaged.join("user-note.txt"), "keep me").unwrap();
+
+        let conflict_payload = link_local_payload(&manager, "codex", "conflict-skill");
+        let conflict_id = publish_command(&manager, &channel_url, &conflict_payload);
+        let report2 = run_signed_once(&device.store, &config).unwrap();
+        assert_eq!(report2.failed, 1, "{report2:#?}");
+        assert_eq!(std::fs::read_to_string(unmanaged.join("user-note.txt")).unwrap(), "keep me");
+        let receipts2 = signed_channel::fetch_signed_receipts(&channel_url, BRANCH, TARGET_DEVICE).unwrap();
+        let receipt2 = receipts2.iter().map(|r| verify_receipt(r, &device.pubkey))
+            .find(|r| r.instruction_id == conflict_id).unwrap();
+        assert_eq!(receipt2.status, RECEIPT_STATUS_FAILED);
+        let _ = device._dir;
+    }
+
+    #[test]
+    fn link_local_rejects_symlink_escape_from_central_library() {
+        let _guard = central_repo::test_base_dir_lock();
+        let device = device_fixture();
+        let _override = OverrideGuard::set(&device.base);
+        authorize_agent(&device.store, "codex", &device.agent_root).unwrap();
+        std::fs::create_dir_all(central_repo::skills_dir()).unwrap();
+
+        let outside = device._dir.path().join("outside-secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("SKILL.md"), "# secret\n").unwrap();
+
+        let link_in_library = central_repo::skills_dir().join("escaped-skill");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_in_library).unwrap();
+        #[cfg(windows)]
+        junction::create(&outside, &link_in_library).unwrap();
+
+        let manager = manager_fixture();
+        let payload = link_local_payload(&manager, "codex", "escaped-skill");
+        let err = execute_link_local(&device.store, &payload).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink") || err.to_string().contains("escapes"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!device.agent_root.join("escaped-skill").exists());
         let _ = device._dir;
     }
 }
