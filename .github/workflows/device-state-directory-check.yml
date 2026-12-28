@@ -70,7 +70,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx vitest run src/views/Devices.test.tsx src/components/RemoteDeviceLibrary.test.tsx src/components/RemoteDeviceLibraryInventory.test.tsx src/components/RemoteSkillWorkspace.test.tsx src/components/RemoteAgentWorkspace.test.tsx src/components/Sidebar.remote.test.tsx src/context/DeviceViewContext.test.tsx
+      - run: npx vitest run src/views/Devices.test.tsx src/components/RemoteDeviceLibrary.test.tsx src/components/RemoteDeviceLibraryInventory.test.tsx src/components/RemoteSkillWorkspace.test.tsx src/components/RemoteAgentWorkspace.test.tsx src/components/RemotePresetView.test.tsx src/components/Sidebar.remote.test.tsx src/context/DeviceViewContext.test.tsx
       - run: npm run build
       - run: node scripts/check-i18n.mjs
 

@@ -24,9 +24,21 @@ const mocks = vi.hoisted(() => {
         created_at: 1,
         last_seen_at: 200,
         online: true,
+        direct_connection: {
+          mode: "ssh_tunnel",
+          ssh_host: "E470C",
+          ssh_port: null,
+          remote_port: 17420,
+          base_url: null,
+          has_token: false,
+          insecure_skip_tls_verify: false,
+        },
         authorized_agents: [
           { key: "codex", name: "Codex", root_path: "/home/u/.codex/skills" },
-          { key: "hermes-shared", name: "Hermes Shared", root_path: "/home/u/.hermes/skills" },
+          { key: "hermes", name: "Hermes Agent", root_path: "/home/u/.hermes/skills" },
+          { key: "hermes-shared", name: "Hermes Shared", root_path: "/home/u/.hermes/shared-skills" },
+          { key: "hermes-ppt-maker", name: "Hermes ppt-maker", root_path: "/home/u/.hermes/profiles/ppt-maker/skills" },
+          { key: "hermes-agent-hr", name: "Hermes agent-hr", root_path: "/home/u/.hermes/profiles/agent-hr/skills" },
         ],
         skill_records: [
           {
@@ -36,6 +48,24 @@ const mocks = vi.hoisted(() => {
             content_hash: "h1",
             deployed_at: 100,
             reported_commit: "direct",
+          },
+          {
+            device_id: "dev-e470c",
+            agent_key: "hermes-ppt-maker",
+            skill_name: "demo-skill",
+            content_hash: "h1",
+            deployed_at: 100,
+            reported_commit: "direct",
+          },
+        ],
+        presets: [
+          {
+            id: "rp-1",
+            name: "Remote Flow",
+            description: "Remote workflow",
+            icon: "rocket",
+            sort_order: 0,
+            skill_names: ["demo-skill"],
           },
         ],
       },
@@ -114,10 +144,19 @@ const mocks = vi.hoisted(() => {
 
   return {
     navigate: vi.fn(),
+    devicesRemotePresetAction: vi.fn(),
     appValue,
     deviceViewValue,
   };
 });
+
+vi.mock("../lib/tauri", () => ({
+  devicesRemotePresetAction: mocks.devicesRemotePresetAction,
+}));
+
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }),
@@ -156,7 +195,34 @@ describe("Sidebar in remote device view", () => {
     vi.unstubAllGlobals();
   });
 
-  it("shows remote authorized agents including 0-skill agents and hides local projects & presets", async () => {
+  it("groups harness vs hermes sub-agents, shows remote presets, and supports creating a remote preset", async () => {
+    const updatedPage: DevicesPage = {
+      ...mocks.deviceViewValue.devicesPage,
+      devices: [
+        {
+          ...mocks.deviceViewValue.devicesPage.devices[0],
+          presets: [
+            ...(mocks.deviceViewValue.devicesPage.devices[0].presets ?? []),
+            {
+              id: "rp-new",
+              name: "Daily Ops",
+              description: null,
+              icon: "briefcase",
+              sort_order: 999,
+              skill_names: [],
+            },
+          ],
+        },
+      ],
+    };
+    mocks.devicesRemotePresetAction.mockResolvedValue({
+      page: updatedPage,
+      preset_id: "rp-new",
+      applied: 1,
+      skipped: 0,
+      errors: [],
+    });
+
     await act(async () =>
       root.render(
         <MemoryRouter initialEntries={["/my-skills"]}>
@@ -165,22 +231,73 @@ describe("Sidebar in remote device view", () => {
       )
     );
 
-    const list = host.querySelector('[data-testid="sidebar-remote-agents"]');
-    expect(list).not.toBeNull();
-    const codexBtn = host.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-codex"]');
-    const hermesBtn = host.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes-shared"]');
+    // Top-level harness agents appear in Global Workspace.
+    const globalList = host.querySelector('[data-testid="sidebar-remote-agents"]');
+    expect(globalList).not.toBeNull();
+    const codexBtn = globalList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-codex"]');
+    const hermesMainBtn = globalList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes"]');
+    const hermesSharedBtn = globalList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes-shared"]');
     expect(codexBtn?.textContent).toContain("Codex");
     expect(codexBtn?.textContent).toContain("1");
-    expect(hermesBtn?.textContent).toContain("Hermes Shared");
-    expect(hermesBtn?.textContent).toContain("0");
+    expect(hermesMainBtn?.textContent).toContain("Hermes Agent");
+    expect(hermesSharedBtn?.textContent).toContain("Hermes Shared");
+    expect(hermesSharedBtn?.textContent).toContain("0");
+    // Hermes sub-agents are NOT in the top-level Harness list.
+    expect(globalList?.querySelector('[data-testid="sidebar-remote-agent-hermes-ppt-maker"]')).toBeNull();
+
+    // Hermes sub-agents appear in their own Hermes Agents section with short names.
+    const hermesList = host.querySelector('[data-testid="sidebar-remote-hermes-agents"]');
+    expect(hermesList).not.toBeNull();
+    const pptBtn = hermesList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes-ppt-maker"]');
+    const hrBtn = hermesList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes-agent-hr"]');
+    expect(pptBtn?.textContent).toContain("ppt-maker");
+    expect(pptBtn?.textContent).not.toContain("Hermes ppt-maker");
+    expect(hrBtn?.textContent).toContain("agent-hr");
 
     // Local-only Projects and Presets are hidden when viewing a remote device.
     expect(host.textContent).not.toContain("Local Project");
     expect(host.textContent).not.toContain("Local Preset");
 
+    // Remote presets section renders remote preset and navigates on click.
+    const presetsList = host.querySelector('[data-testid="sidebar-remote-presets"]');
+    expect(presetsList).not.toBeNull();
+    const remotePresetBtn = host.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-preset-rp-1"]');
+    expect(remotePresetBtn?.textContent).toContain("Remote Flow");
+
     await act(async () => {
-      hermesBtn?.click();
+      pptBtn?.click();
     });
-    expect(mocks.navigate).toHaveBeenCalledWith("/global-workspace/hermes-shared");
+    expect(mocks.navigate).toHaveBeenCalledWith("/global-workspace/hermes-ppt-maker");
+
+    await act(async () => {
+      remotePresetBtn?.click();
+    });
+    expect(mocks.navigate).toHaveBeenCalledWith("/preset/rp-1");
+
+    // Clicking "+ New Preset" opens dialog and invokes devicesRemotePresetAction.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-create-preset"]')?.click();
+    });
+    const nameInput = host.querySelector<HTMLInputElement>('input[placeholder="preset.namePlaceholder"]');
+    expect(nameInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(nameInput, "Daily Ops");
+      nameInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const createBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent === "common.create"
+    );
+    await act(async () => {
+      createBtn?.click();
+    });
+    expect(mocks.devicesRemotePresetAction).toHaveBeenCalledWith("dev-e470c", {
+      op: "create",
+      name: "Daily Ops",
+      description: null,
+      icon: "briefcase",
+    });
+    expect(mocks.deviceViewValue.setDevicesPage).toHaveBeenCalledWith(updatedPage);
+    expect(mocks.navigate).toHaveBeenCalledWith("/preset/rp-new");
   });
 });

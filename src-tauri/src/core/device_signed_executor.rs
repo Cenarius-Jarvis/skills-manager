@@ -852,17 +852,13 @@ fn execute_deploy(
 
 /// Link-local: deploy an existing skill from this device's central library
 /// into an authorized agent root without fetching from Git.
-fn execute_link_local(
+pub(crate) fn link_local_skill_for_agent(
     store: &SkillStore,
-    payload: &SignedCommandPayload,
+    agent_key: &str,
+    skill_name: &str,
     extra_agent_roots: &HashMap<String, PathBuf>,
 ) -> Result<PathBuf> {
-    let agent_key = payload.agent_key.as_str();
-    let name = payload
-        .skill_name
-        .as_deref()
-        .context("link-local command must name a skill")?;
-    devices::validate_skill_name(name)?;
+    devices::validate_skill_name(skill_name)?;
 
     let root = resolve_authorized_agent_root(store, agent_key, extra_agent_roots)?
         .context("agent is not authorized on this device")?;
@@ -873,7 +869,7 @@ fn execute_link_local(
     let skills_root_canonical =
         std::fs::canonicalize(&skills_root).context("central skills directory is unavailable")?;
 
-    let direct_path = skills_root.join(name);
+    let direct_path = skills_root.join(skill_name);
     let mut existing_skill = store.get_skill_by_central_path(&direct_path.to_string_lossy())?;
     let candidate_path = match &existing_skill {
         Some(skill) => PathBuf::from(&skill.central_path),
@@ -885,8 +881,8 @@ fn execute_link_local(
                     Path::new(&skill.central_path)
                         .file_name()
                         .and_then(|f| f.to_str())
-                        == Some(name)
-                        || skill.name == name
+                        == Some(skill_name)
+                        || skill.name == skill_name
                 });
                 if let Some(skill) = matched {
                     let path = PathBuf::from(&skill.central_path);
@@ -900,15 +896,15 @@ fn execute_link_local(
     };
 
     let source_meta = std::fs::symlink_metadata(&candidate_path)
-        .with_context(|| format!("skill {name:?} does not exist in central library"))?;
+        .with_context(|| format!("skill {skill_name:?} does not exist in central library"))?;
     if source_meta.file_type().is_symlink() {
-        bail!("skill {name:?} in central library is a symlink; refusing");
+        bail!("skill {skill_name:?} in central library is a symlink; refusing");
     }
     if !source_meta.is_dir() {
-        bail!("skill {name:?} in central library is not a directory");
+        bail!("skill {skill_name:?} in central library is not a directory");
     }
     let central = std::fs::canonicalize(&candidate_path)
-        .with_context(|| format!("skill {name:?} in central library is unavailable"))?;
+        .with_context(|| format!("skill {skill_name:?} in central library is unavailable"))?;
     if !central.starts_with(&skills_root_canonical) || central == skills_root_canonical {
         bail!("resolved skill path escapes central skills root");
     }
@@ -918,7 +914,7 @@ fn execute_link_local(
     std::fs::create_dir_all(&root).context("authorized agent root is unavailable")?;
     let root_canonical =
         std::fs::canonicalize(&root).context("authorized agent root is unavailable")?;
-    let target = root_canonical.join(name);
+    let target = root_canonical.join(skill_name);
 
     let hash = content_hash::hash_directory(&central)?;
     let actual = if mode == sync_engine::SyncMode::Copy
@@ -970,22 +966,31 @@ fn execute_link_local(
     Ok(target)
 }
 
-/// Undeploy: remove only a managed deployment recorded by a prior signed
-/// deploy, inside the authorized root. Foreign directories are never touched.
-fn execute_undeploy(
+fn execute_link_local(
     store: &SkillStore,
     payload: &SignedCommandPayload,
     extra_agent_roots: &HashMap<String, PathBuf>,
 ) -> Result<PathBuf> {
-    let agent_key = payload.agent_key.as_str();
     let name = payload
         .skill_name
         .as_deref()
-        .context("undeploy command must name a skill")?;
+        .context("link-local command must name a skill")?;
+    link_local_skill_for_agent(store, payload.agent_key.as_str(), name, extra_agent_roots)
+}
+
+/// Undeploy: remove only a managed deployment recorded by a prior signed
+/// deploy, inside the authorized root. Foreign directories are never touched.
+pub(crate) fn undeploy_skill_for_agent(
+    store: &SkillStore,
+    agent_key: &str,
+    skill_name: &str,
+    extra_agent_roots: &HashMap<String, PathBuf>,
+) -> Result<PathBuf> {
+    devices::validate_skill_name(skill_name)?;
     let root = resolve_authorized_agent_root(store, agent_key, extra_agent_roots)?
         .context("agent is not authorized on this device")?;
     let root_canonical = std::fs::canonicalize(&root).context("authorized agent root is unavailable")?;
-    let target = root_canonical.join(name);
+    let target = root_canonical.join(skill_name);
 
     let records = store.get_all_targets()?;
     let known = records.iter().find(|row| {
@@ -1044,6 +1049,18 @@ fn execute_undeploy(
     sync_metadata::write_all_from_db_unlocked(store)
         .context("publishing skill metadata failed; removal completed")?;
     Ok(target)
+}
+
+fn execute_undeploy(
+    store: &SkillStore,
+    payload: &SignedCommandPayload,
+    extra_agent_roots: &HashMap<String, PathBuf>,
+) -> Result<PathBuf> {
+    let name = payload
+        .skill_name
+        .as_deref()
+        .context("undeploy command must name a skill")?;
+    undeploy_skill_for_agent(store, payload.agent_key.as_str(), name, extra_agent_roots)
 }
 
 /// Receipts are durable before they are pushed: an entry is written when the

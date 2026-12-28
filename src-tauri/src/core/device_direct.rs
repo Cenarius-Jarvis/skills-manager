@@ -38,8 +38,10 @@ use super::devices::{
     DeviceSkillRecordRow, DeviceStateReport, LibraryReport,
 };
 use super::signed_channel::{self, SignedChannelMessage, SignedCommandPayload};
-use super::skill_store::SkillStore;
+use super::skill_store::{ScenarioRecord, SkillRecord, SkillStore};
 use super::ssh_tunnel::{self, SshTunnelManager};
+use super::sync_engine::{self, TargetState};
+use super::sync_metadata;
 use super::tool_adapters;
 
 pub const DIRECT_PROTOCOL_VERSION: u32 = 1;
@@ -50,6 +52,7 @@ const AGENT_AUTH_PREFIX: &str = "device.agent_auth.";
 const DIRECT_CONFIG_PREFIX: &str = "device.direct.";
 const KNOWN_AGENTS_PREFIX: &str = "device.known_agents.";
 const SKILL_DESCRIPTIONS_PREFIX: &str = "device.skill_descriptions.";
+const PRESETS_PREFIX: &str = "device.presets.";
 const DIRECT_STATE_TRUSTED_PREFIX: &str = "device.direct_state_trusted.";
 const DIRECT_REQUEST_PREFIX: &str = "device.direct-request.v1.";
 
@@ -196,6 +199,75 @@ pub struct DirectConnectionTestResult {
     pub device_id_matches: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePresetInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub sort_order: i32,
+    #[serde(default)]
+    pub skill_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RemotePresetOp {
+    Create {
+        name: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    Update {
+        preset_id: String,
+        name: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    Delete {
+        preset_id: String,
+    },
+    SetSkill {
+        preset_id: String,
+        skill_name: String,
+        included: bool,
+    },
+    DeployToAgents {
+        preset_id: String,
+        agent_keys: Vec<String>,
+    },
+    UndeployFromAgents {
+        preset_id: String,
+        agent_keys: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedPresetCommandPayload {
+    pub schema: u32,
+    pub target_device: String,
+    pub issued_by: String,
+    pub op: RemotePresetOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectPresetResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    pub applied: usize,
+    pub skipped: usize,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    pub state_snapshot: DirectStateSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectStateSnapshot {
     pub schema: u32,
@@ -210,6 +282,8 @@ pub struct DirectStateSnapshot {
     pub library: LibraryReport,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub skill_descriptions: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<RemotePresetInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +308,11 @@ fn known_agents_key(device_id: &str) -> Result<String> {
 fn skill_descriptions_key(device_id: &str) -> Result<String> {
     devices::validate_device_id(device_id)?;
     Ok(format!("{SKILL_DESCRIPTIONS_PREFIX}{device_id}"))
+}
+
+fn presets_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{PRESETS_PREFIX}{device_id}"))
 }
 
 fn direct_trusted_key(device_id: &str) -> Result<String> {
@@ -426,6 +505,17 @@ pub fn get_skill_descriptions(
         return Ok(HashMap::new());
     }
     serde_json::from_str(&raw).context("saved skill descriptions map is invalid JSON")
+}
+
+pub fn get_remote_presets(store: &SkillStore, device_id: &str) -> Result<Vec<RemotePresetInfo>> {
+    let key = presets_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).context("saved remote presets list is invalid JSON")
 }
 
 // ── Remote-side state collection & HTTP daemon ──
@@ -671,6 +761,28 @@ pub fn collect_direct_state_snapshot_with_hermes(
         }
     }
 
+    let mut presets = Vec::new();
+    if let Ok(scenarios) = store.get_all_scenarios() {
+        for scenario in scenarios {
+            let mut skill_names: Vec<String> = store
+                .get_skills_for_scenario(&scenario.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect();
+            skill_names.sort();
+            skill_names.dedup();
+            presets.push(RemotePresetInfo {
+                id: scenario.id,
+                name: scenario.name,
+                description: scenario.description,
+                icon: scenario.icon,
+                sort_order: scenario.sort_order,
+                skill_names,
+            });
+        }
+    }
+
     Ok(DirectStateSnapshot {
         schema: DIRECT_PROTOCOL_VERSION,
         device_id,
@@ -682,6 +794,7 @@ pub fn collect_direct_state_snapshot_with_hermes(
         state,
         library,
         skill_descriptions,
+        presets,
     })
 }
 
@@ -767,6 +880,348 @@ fn request_authorized(auth_header: Option<&str>, expected_token: Option<&str>) -
     verify_slices_are_equal(provided.trim().as_bytes(), expected.as_bytes()).is_ok()
 }
 
+fn collect_hermes_extra_roots(hermes_discovery_home: Option<&Path>) -> HashMap<String, PathBuf> {
+    hermes_discovery_home
+        .map(|home| {
+            discover_hermes_remote_agents_in(home)
+                .into_iter()
+                .filter(|(_, root)| root.is_absolute())
+                .map(|(info, root)| (info.key, root))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn read_json_body<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    headers: &HashMap<String, String>,
+    invalid_json_prefix: &str,
+) -> std::result::Result<T, (u16, String)> {
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        return Err((
+            411,
+            "chunked transfer encoding is not supported".to_string(),
+        ));
+    }
+    let Some(content_len) = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return Err((411, "Content-Length header is required".to_string()));
+    };
+    if content_len > MAX_COMMAND_BODY_BYTES {
+        return Err((413, "command payload exceeds 1 MiB".to_string()));
+    }
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
+    let mut body = vec![0u8; content_len];
+    if let Err(err) = reader.read_exact(&mut body) {
+        return Err((400, format!("failed to read body: {err}")));
+    }
+    serde_json::from_slice(&body).map_err(|err| (400, format!("{invalid_json_prefix}: {err}")))
+}
+
+fn validate_preset_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 100 {
+        bail!("preset name must be 1-100 characters");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        bail!("preset name must not contain control characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn ensure_preset_exists(store: &SkillStore, preset_id: &str) -> Result<()> {
+    let id = preset_id.trim();
+    if id.is_empty() {
+        bail!("preset_id is required");
+    }
+    let exists = store.get_all_scenarios()?.into_iter().any(|s| s.id == id);
+    if !exists {
+        bail!("preset {id:?} not found");
+    }
+    Ok(())
+}
+
+fn dedup_agent_keys(agent_keys: &[String]) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in agent_keys {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        devices::validate_agent_key(trimmed)?;
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.is_empty() {
+        bail!("agent_keys must not be empty");
+    }
+    Ok(out)
+}
+
+fn is_skill_already_deployed_to_agent(
+    store: &SkillStore,
+    agent_key: &str,
+    root: &Path,
+    skill: &SkillRecord,
+) -> bool {
+    let target = root.join(&skill.name);
+    let central_path = PathBuf::from(&skill.central_path);
+    let fallback_central = central_repo::skills_dir().join(&skill.name);
+    for candidate in [&central_path, &fallback_central] {
+        if let Ok(TargetState::LinkToSource) =
+            sync_engine::classify_target(&target, Some(candidate))
+        {
+            return true;
+        }
+    }
+    if target.is_dir() {
+        let target_canonical = std::fs::canonicalize(&target).ok();
+        if let Ok(rows) = store.get_all_targets() {
+            if rows.iter().any(|row| {
+                row.skill_id == skill.id
+                    && row.tool == agent_key
+                    && row.status == "ok"
+                    && (Path::new(&row.target_path) == target
+                        || target_canonical.as_ref().is_some_and(|c| {
+                            std::fs::canonicalize(&row.target_path)
+                                .ok()
+                                .as_ref()
+                                == Some(c)
+                        }))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct PresetExecutionOutcome {
+    preset_id: Option<String>,
+    applied: usize,
+    skipped: usize,
+    errors: Vec<String>,
+}
+
+fn execute_preset_op_on_daemon(
+    store: &SkillStore,
+    hermes_discovery_home: Option<&Path>,
+    op: RemotePresetOp,
+) -> Result<PresetExecutionOutcome> {
+    match op {
+        RemotePresetOp::Create {
+            name,
+            description,
+            icon,
+        } => {
+            let trimmed_name = validate_preset_name(&name)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let record = ScenarioRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: trimmed_name,
+                description: description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                icon: icon
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                sort_order: 999,
+                created_at: now,
+                updated_at: now,
+            };
+            let id = record.id.clone();
+            sync_metadata::with_repo_lock("remote create preset", || {
+                store.insert_scenario(&record)?;
+                sync_metadata::write_all_from_db_unlocked(store)
+            })?;
+            Ok(PresetExecutionOutcome {
+                preset_id: Some(id),
+                applied: 1,
+                skipped: 0,
+                errors: Vec::new(),
+            })
+        }
+        RemotePresetOp::Update {
+            preset_id,
+            name,
+            description,
+            icon,
+        } => {
+            ensure_preset_exists(store, &preset_id)?;
+            let trimmed_name = validate_preset_name(&name)?;
+            let desc = description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ic = icon.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            sync_metadata::with_repo_lock("remote update preset", || {
+                store.update_scenario(&preset_id, &trimmed_name, desc, ic)?;
+                sync_metadata::write_all_from_db_unlocked(store)
+            })?;
+            Ok(PresetExecutionOutcome {
+                preset_id: Some(preset_id),
+                applied: 1,
+                skipped: 0,
+                errors: Vec::new(),
+            })
+        }
+        RemotePresetOp::Delete { preset_id } => {
+            ensure_preset_exists(store, &preset_id)?;
+            let was_active = store.get_active_scenario_id()?.as_deref() == Some(preset_id.as_str());
+            sync_metadata::with_repo_lock("remote delete preset", || {
+                if was_active {
+                    store.clear_active_scenario()?;
+                }
+                store.delete_scenario(&preset_id)?;
+                sync_metadata::write_all_from_db_unlocked(store)
+            })?;
+            Ok(PresetExecutionOutcome {
+                preset_id: Some(preset_id),
+                applied: 1,
+                skipped: 0,
+                errors: Vec::new(),
+            })
+        }
+        RemotePresetOp::SetSkill {
+            preset_id,
+            skill_name,
+            included,
+        } => {
+            ensure_preset_exists(store, &preset_id)?;
+            devices::validate_skill_name(&skill_name)?;
+            let skill = store
+                .get_all_skills()?
+                .into_iter()
+                .find(|s| s.name == skill_name)
+                .with_context(|| format!("skill {skill_name:?} not found on this device"))?;
+            sync_metadata::with_repo_lock("remote set preset skill", || {
+                if included {
+                    store.add_skill_to_scenario(&preset_id, &skill.id)?;
+                } else {
+                    store.remove_skill_from_scenario(&preset_id, &skill.id)?;
+                }
+                sync_metadata::write_all_from_db_unlocked(store)
+            })?;
+            Ok(PresetExecutionOutcome {
+                preset_id: Some(preset_id),
+                applied: 1,
+                skipped: 0,
+                errors: Vec::new(),
+            })
+        }
+        RemotePresetOp::DeployToAgents {
+            preset_id,
+            agent_keys,
+        } => {
+            ensure_preset_exists(store, &preset_id)?;
+            let agents = dedup_agent_keys(&agent_keys)?;
+            let extra_agent_roots = collect_hermes_extra_roots(hermes_discovery_home);
+            let skills = store.get_skills_for_scenario(&preset_id)?;
+            let mut applied = 0usize;
+            let mut skipped = 0usize;
+            let mut errors = Vec::new();
+            for agent_key in &agents {
+                let Some(root) = device_signed_executor::resolve_authorized_agent_root(
+                    store,
+                    agent_key,
+                    &extra_agent_roots,
+                )?
+                else {
+                    errors.push(format!("{agent_key}: agent is not authorized on this device"));
+                    continue;
+                };
+                for skill in &skills {
+                    if is_skill_already_deployed_to_agent(store, agent_key, &root, skill) {
+                        skipped += 1;
+                        continue;
+                    }
+                    match device_signed_executor::link_local_skill_for_agent(
+                        store,
+                        agent_key,
+                        &skill.name,
+                        &extra_agent_roots,
+                    ) {
+                        Ok(_) => applied += 1,
+                        Err(err) => errors.push(format!("{agent_key}/{}: {err:#}", skill.name)),
+                    }
+                }
+            }
+            Ok(PresetExecutionOutcome {
+                preset_id: Some(preset_id),
+                applied,
+                skipped,
+                errors,
+            })
+        }
+        RemotePresetOp::UndeployFromAgents {
+            preset_id,
+            agent_keys,
+        } => {
+            ensure_preset_exists(store, &preset_id)?;
+            let agents = dedup_agent_keys(&agent_keys)?;
+            let extra_agent_roots = collect_hermes_extra_roots(hermes_discovery_home);
+            let skills = store.get_skills_for_scenario(&preset_id)?;
+            let mut applied = 0usize;
+            let mut skipped = 0usize;
+            let mut errors = Vec::new();
+            for agent_key in &agents {
+                let Some(root) = device_signed_executor::resolve_authorized_agent_root(
+                    store,
+                    agent_key,
+                    &extra_agent_roots,
+                )?
+                else {
+                    errors.push(format!("{agent_key}: agent is not authorized on this device"));
+                    continue;
+                };
+                for skill in &skills {
+                    let target = root.join(&skill.name);
+                    match std::fs::symlink_metadata(&target) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            skipped += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    match device_signed_executor::undeploy_skill_for_agent(
+                        store,
+                        agent_key,
+                        &skill.name,
+                        &extra_agent_roots,
+                    ) {
+                        Ok(_) => applied += 1,
+                        Err(err) => errors.push(format!("{agent_key}/{}: {err:#}", skill.name)),
+                    }
+                }
+            }
+            Ok(PresetExecutionOutcome {
+                preset_id: Some(preset_id),
+                applied,
+                skipped,
+                errors,
+            })
+        }
+    }
+}
+
 fn handle_daemon_connection(
     mut stream: TcpStream,
     store: &SkillStore,
@@ -846,60 +1301,19 @@ fn handle_daemon_connection(
             }
         }
         ("POST", "/v1/commands") => {
-            if headers
-                .get("transfer-encoding")
-                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-            {
-                write_error_response(
-                    &mut stream,
-                    411,
-                    "chunked transfer encoding is not supported",
-                );
-                return;
-            }
-            let Some(content_len) = headers
-                .get("content-length")
-                .and_then(|v| v.parse::<usize>().ok())
-            else {
-                write_error_response(&mut stream, 411, "Content-Length header is required");
-                return;
-            };
-            if content_len > MAX_COMMAND_BODY_BYTES {
-                write_error_response(&mut stream, 413, "command payload exceeds 1 MiB");
-                return;
-            }
-            if headers
-                .get("expect")
-                .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
-            {
-                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-                let _ = stream.flush();
-            }
-            let mut body = vec![0u8; content_len];
-            if let Err(err) = reader.read_exact(&mut body) {
-                write_error_response(&mut stream, 400, format!("failed to read body: {err}"));
-                return;
-            }
-            let message: SignedChannelMessage = match serde_json::from_slice(&body) {
+            let message: SignedChannelMessage = match read_json_body(
+                &mut stream,
+                &mut reader,
+                &headers,
+                "invalid signed command JSON",
+            ) {
                 Ok(msg) => msg,
-                Err(err) => {
-                    write_error_response(
-                        &mut stream,
-                        400,
-                        format!("invalid signed command JSON: {err}"),
-                    );
+                Err((status, msg)) => {
+                    write_error_response(&mut stream, status, msg);
                     return;
                 }
             };
-            let extra_agent_roots: HashMap<String, PathBuf> = hermes_discovery_home
-                .map(|home| {
-                    discover_hermes_remote_agents_in(home)
-                        .into_iter()
-                        .filter(|(_, root)| root.is_absolute())
-                        .map(|(info, root)| (info.key, root))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let extra_agent_roots = collect_hermes_extra_roots(hermes_discovery_home);
             let (receipt, receipt_payload) =
                 match device_signed_executor::execute_single_signed_command_with_roots(
                     store,
@@ -931,6 +1345,128 @@ fn handle_daemon_connection(
             let resp = DirectCommandResponse {
                 receipt,
                 receipt_payload,
+                state_snapshot,
+            };
+            write_json_response(&mut stream, 200, &resp);
+        }
+        ("POST", "/v1/presets") => {
+            let message: SignedChannelMessage = match read_json_body(
+                &mut stream,
+                &mut reader,
+                &headers,
+                "invalid signed preset command JSON",
+            ) {
+                Ok(msg) => msg,
+                Err((status, msg)) => {
+                    write_error_response(&mut stream, status, msg);
+                    return;
+                }
+            };
+            let signature = match hex::decode(&message.signature) {
+                Ok(bytes) if bytes.len() == 64 => bytes,
+                _ => {
+                    write_error_response(&mut stream, 400, "invalid signature encoding");
+                    return;
+                }
+            };
+            let manager_id = message.envelope.device_id.clone();
+            let now = chrono::Utc::now().timestamp();
+            let claim_res = store.with_conn_mut(|conn| {
+                device_pairing::verify_and_claim_paired(
+                    conn,
+                    &message.envelope,
+                    &signature,
+                    message.payload_json.as_bytes(),
+                    &manager_id,
+                    MessageKind::Command,
+                    now,
+                )
+            });
+            let _claimed = match claim_res {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    write_error_response(&mut stream, 400, "signed preset command is a replay");
+                    return;
+                }
+                Err(err) => {
+                    write_error_response(&mut stream, 400, format!("{err:#}"));
+                    return;
+                }
+            };
+            let payload: SignedPresetCommandPayload =
+                match serde_json::from_str(&message.payload_json) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        write_error_response(
+                            &mut stream,
+                            400,
+                            format!("invalid signed preset command payload JSON: {err}"),
+                        );
+                        return;
+                    }
+                };
+            if payload.schema != DIRECT_PROTOCOL_VERSION {
+                write_error_response(
+                    &mut stream,
+                    400,
+                    format!("unsupported preset command schema {}", payload.schema),
+                );
+                return;
+            }
+            if payload.issued_by != manager_id {
+                write_error_response(
+                    &mut stream,
+                    400,
+                    "preset command issuer does not match envelope signer",
+                );
+                return;
+            }
+            let local_device_id = match devices::local_device_id(store) {
+                Ok(id) => id,
+                Err(err) => {
+                    write_error_response(&mut stream, 500, format!("{err:#}"));
+                    return;
+                }
+            };
+            if payload.target_device != local_device_id {
+                write_error_response(
+                    &mut stream,
+                    400,
+                    format!(
+                        "preset command target_device {:?} does not match this device {:?}",
+                        payload.target_device, local_device_id
+                    ),
+                );
+                return;
+            }
+            let outcome = match execute_preset_op_on_daemon(store, hermes_discovery_home, payload.op) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    write_error_response(&mut stream, 400, format!("{err:#}"));
+                    return;
+                }
+            };
+            let state_snapshot = match collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            ) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    write_error_response(
+                        &mut stream,
+                        500,
+                        format!("preset op executed, but collecting updated state failed: {err:#}"),
+                    );
+                    return;
+                }
+            };
+            let resp = DirectPresetResponse {
+                ok: outcome.errors.is_empty(),
+                preset_id: outcome.preset_id,
+                applied: outcome.applied,
+                skipped: outcome.skipped,
+                errors: outcome.errors,
                 state_snapshot,
             };
             write_json_response(&mut stream, 200, &resp);
@@ -1133,19 +1669,42 @@ fn send_json_post<B: Serialize, T: for<'de> Deserialize<'de>>(
     path: &str,
     payload: &B,
 ) -> Result<T> {
-    let base = resolve_endpoint_base(tunnels, device_id, config)?;
-    let url = format!("{base}{path}");
-    let client = build_http_client(config.insecure_skip_tls_verify, HTTP_COMMAND_TIMEOUT_SECS)?;
-    let mut req = client.post(&url).json(payload);
-    if let Some(tok) = config.bearer_token.as_deref().filter(|t| !t.is_empty()) {
-        req = req.bearer_auth(tok);
-    }
-    let resp = match req.send() {
-        Ok(resp) => resp,
-        Err(err) => {
-            if config.mode == DirectTransportMode::SshTunnel {
-                tunnels.invalidate(device_id);
+    let max_attempts = if config.mode == DirectTransportMode::SshTunnel {
+        2
+    } else {
+        1
+    };
+    let mut last_err = None;
+    let mut resp_opt = None;
+    for attempt in 0..max_attempts {
+        let base = resolve_endpoint_base(tunnels, device_id, config)?;
+        let url = format!("{base}{path}");
+        let client =
+            build_http_client(config.insecure_skip_tls_verify, HTTP_COMMAND_TIMEOUT_SECS)?;
+        let mut req = client.post(&url).json(payload);
+        if let Some(tok) = config.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        match req.send() {
+            Ok(resp) => {
+                resp_opt = Some((url, resp));
+                break;
             }
+            Err(err) => {
+                if config.mode == DirectTransportMode::SshTunnel {
+                    tunnels.invalidate(device_id);
+                }
+                last_err = Some((url, err));
+                if attempt + 1 < max_attempts {
+                    continue;
+                }
+            }
+        }
+    }
+    let (url, resp) = match resp_opt {
+        Some(pair) => pair,
+        None => {
+            let (url, err) = last_err.expect("at least one attempt ran");
             return Err(err).with_context(|| format!("failed to send command to {url}"));
         }
     };
@@ -1267,6 +1826,10 @@ pub fn import_direct_snapshot(store: &SkillStore, snapshot: &DirectStateSnapshot
     store.set_setting(
         &skill_descriptions_key(&snapshot.device_id)?,
         &serde_json::to_string(&snapshot.skill_descriptions)?,
+    )?;
+    store.set_setting(
+        &presets_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.presets)?,
     )?;
     Ok(())
 }
@@ -1498,10 +2061,54 @@ pub fn execute_direct_command(
     Ok(row)
 }
 
+pub fn execute_remote_preset_op(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    op: RemotePresetOp,
+) -> Result<DirectPresetResponse> {
+    devices::validate_device_id(device_id)?;
+    let config = get_direct_config(store, device_id)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("direct connection is disabled for {device_id}");
+    }
+    let identity = device_identity::ensure_identity(store)?;
+    let payload = SignedPresetCommandPayload {
+        schema: DIRECT_PROTOCOL_VERSION,
+        target_device: device_id.trim().to_string(),
+        issued_by: identity.device_id.clone(),
+        op,
+    };
+    let payload_json = serde_json::to_string(&payload)?;
+    let now = chrono::Utc::now().timestamp();
+    let signed = identity.sign_message(
+        MessageKind::Command,
+        payload_json.clone().into_bytes(),
+        now,
+        300,
+    )?;
+    let message = SignedChannelMessage {
+        envelope: signed.envelope,
+        signature: hex::encode(signed.signature),
+        payload_json,
+    };
+
+    let response: DirectPresetResponse =
+        send_json_post(tunnels, device_id, &config, "/v1/presets", &message)?;
+    if response.state_snapshot.device_id != device_id {
+        bail!(
+            "remote device reported id {:?}, expected {:?}",
+            response.state_snapshot.device_id,
+            device_id
+        );
+    }
+    import_direct_snapshot(store, &response.state_snapshot)?;
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::skill_store::SkillRecord;
     use std::sync::Arc;
 
     struct OverrideGuard;
@@ -2066,5 +2673,331 @@ mod tests {
             .find(|row| row.agent_key == "hermes-nonexistent")
             .expect("rejected instruction should be recorded");
         assert_eq!(rejected_row.receipt_status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn direct_daemon_remote_preset_crud_and_batch_deploy_undeploy() {
+        let _guard = central_repo::test_base_dir_lock();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote_base = remote_dir.path().join("sm-base");
+        let remote_skills_dir = remote_base.join("skills");
+        let demo_skill_dir = remote_skills_dir.join("demo-skill");
+        let second_skill_dir = remote_skills_dir.join("second-skill");
+        std::fs::create_dir_all(&demo_skill_dir).unwrap();
+        std::fs::create_dir_all(&second_skill_dir).unwrap();
+        std::fs::write(
+            demo_skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo description\n---\n# Demo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            second_skill_dir.join("SKILL.md"),
+            "---\nname: second-skill\ndescription: Second description\n---\n# Second\n",
+        )
+        .unwrap();
+        let _override = OverrideGuard::set(&remote_base);
+
+        let codex_root = remote_dir.path().join("agent-codex");
+        std::fs::create_dir_all(&codex_root).unwrap();
+
+        let hermes_home = remote_dir.path().join("hermes-home");
+        let fresh_skills = hermes_home.join("profiles").join("fresh-bot").join("skills");
+        std::fs::create_dir_all(hermes_home.join("skills")).unwrap();
+        std::fs::create_dir_all(hermes_home.join("shared-skills")).unwrap();
+        std::fs::create_dir_all(&fresh_skills).unwrap();
+
+        let remote_store = Arc::new(SkillStore::new(&remote_dir.path().join("remote.db")).unwrap());
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-remote-e470c")
+            .unwrap();
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_NAME, "E470C")
+            .unwrap();
+        let remote_identity = device_identity::ensure_identity(&remote_store).unwrap();
+        device_signed_executor::authorize_agent(&remote_store, "codex", &codex_root).unwrap();
+
+        for (id, name, path) in [
+            ("skill-demo", "demo-skill", &demo_skill_dir),
+            ("skill-second", "second-skill", &second_skill_dir),
+        ] {
+            remote_store
+                .insert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: Some(format!("{name} description")),
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: path.to_string_lossy().to_string(),
+                    content_hash: None,
+                    enabled: true,
+                    created_at: 100,
+                    updated_at: 100,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+
+        let manager_dir = tempfile::tempdir().unwrap();
+        let manager_store = SkillStore::new(&manager_dir.path().join("manager.db")).unwrap();
+        manager_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-manager-win")
+            .unwrap();
+        let manager_identity = device_identity::ensure_identity(&manager_store).unwrap();
+
+        let manager_manifest = manager_identity
+            .pairing_manifest(&[MessageKind::Command])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &remote_store,
+            &serde_json::to_string(&manager_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let remote_manifest = remote_identity
+            .pairing_manifest(&[MessageKind::Receipt])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &manager_store,
+            &serde_json::to_string(&remote_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop_thread = stop.clone();
+        let store_thread = remote_store.clone();
+        let token = "test-remote-presets-token";
+        let options = DaemonOptions {
+            allowed_roots: Vec::new(),
+            token: Some(token.to_string()),
+            hermes_discovery_home: Some(hermes_home.clone()),
+        };
+        let server_thread = std::thread::spawn(move || {
+            serve_daemon_with_stop_and_options(
+                &store_thread,
+                "127.0.0.1:0",
+                &options,
+                Some(&stop_thread),
+                Some(tx),
+            )
+            .unwrap();
+        });
+        struct StopGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                if let Some(h) = self.1.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _stop_guard = StopGuard(stop, Some(server_thread));
+
+        let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        manager_store
+            .upsert_device(&DeviceRow {
+                id: "dev-remote-e470c".to_string(),
+                name: "E470C".to_string(),
+                platform: Some("linux".to_string()),
+                created_at: 1,
+                last_seen_at: None,
+                last_state_commit: None,
+            })
+            .unwrap();
+        let tunnels = SshTunnelManager::new();
+        save_direct_config(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: addr.port(),
+                base_url: Some(base_url),
+                bearer_token: Some(token.to_string()),
+                clear_token: false,
+                insecure_skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+
+        // 1. Create preset
+        let created = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::Create {
+                name: "Work Flow".to_string(),
+                description: Some("Daily preset".to_string()),
+                icon: Some("briefcase".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(created.ok);
+        let preset_id = created.preset_id.clone().expect("preset_id should be returned");
+        assert_eq!(created.state_snapshot.presets.len(), 1);
+        assert_eq!(created.state_snapshot.presets[0].name, "Work Flow");
+        assert!(created.state_snapshot.presets[0].skill_names.is_empty());
+        assert_eq!(
+            get_remote_presets(&manager_store, "dev-remote-e470c").unwrap().len(),
+            1
+        );
+
+        // 2. Update preset
+        let updated = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::Update {
+                preset_id: preset_id.clone(),
+                name: "Dev Flow".to_string(),
+                description: Some("Updated desc".to_string()),
+                icon: Some("rocket".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(updated.ok);
+        assert_eq!(updated.state_snapshot.presets[0].name, "Dev Flow");
+        assert_eq!(
+            updated.state_snapshot.presets[0].description.as_deref(),
+            Some("Updated desc")
+        );
+        assert_eq!(
+            updated.state_snapshot.presets[0].icon.as_deref(),
+            Some("rocket")
+        );
+
+        // 3. SetSkill (add demo-skill & second-skill, then remove second-skill)
+        let added1 = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::SetSkill {
+                preset_id: preset_id.clone(),
+                skill_name: "demo-skill".to_string(),
+                included: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(added1.state_snapshot.presets[0].skill_names, vec!["demo-skill"]);
+
+        let added2 = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::SetSkill {
+                preset_id: preset_id.clone(),
+                skill_name: "second-skill".to_string(),
+                included: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            added2.state_snapshot.presets[0].skill_names,
+            vec!["demo-skill", "second-skill"]
+        );
+
+        let removed_skill = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::SetSkill {
+                preset_id: preset_id.clone(),
+                skill_name: "second-skill".to_string(),
+                included: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            removed_skill.state_snapshot.presets[0].skill_names,
+            vec!["demo-skill"]
+        );
+
+        // 4. DeployToAgents (explicit codex + auto-discovered hermes-fresh-bot, plus dedup)
+        let deployed = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::DeployToAgents {
+                preset_id: preset_id.clone(),
+                agent_keys: vec![
+                    "codex".to_string(),
+                    "hermes-fresh-bot".to_string(),
+                    "hermes-fresh-bot".to_string(),
+                ],
+            },
+        )
+        .unwrap();
+        assert!(deployed.ok, "unexpected errors: {:?}", deployed.errors);
+        assert_eq!(deployed.applied, 2);
+        assert_eq!(deployed.skipped, 0);
+        assert!(codex_root.join("demo-skill").join("SKILL.md").exists());
+        assert!(fresh_skills.join("demo-skill").join("SKILL.md").exists());
+        assert!(deployed
+            .state_snapshot
+            .state
+            .agents
+            .iter()
+            .any(|a| a.key == "hermes-fresh-bot"
+                && a.skills.iter().any(|s| s.name == "demo-skill")));
+
+        // 5. Idempotent re-deploy counts skipped
+        let redeployed = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::DeployToAgents {
+                preset_id: preset_id.clone(),
+                agent_keys: vec!["codex".to_string(), "hermes-fresh-bot".to_string()],
+            },
+        )
+        .unwrap();
+        assert!(redeployed.ok);
+        assert_eq!(redeployed.applied, 0);
+        assert_eq!(redeployed.skipped, 2);
+
+        // 6. UndeployFromAgents (also handles missing/already-undeployed gracefully)
+        let undeployed = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::UndeployFromAgents {
+                preset_id: preset_id.clone(),
+                agent_keys: vec!["codex".to_string(), "hermes-fresh-bot".to_string()],
+            },
+        )
+        .unwrap();
+        assert!(undeployed.ok, "unexpected errors: {:?}", undeployed.errors);
+        assert_eq!(undeployed.applied, 2);
+        assert_eq!(undeployed.skipped, 0);
+        assert!(!codex_root.join("demo-skill").exists());
+        assert!(!fresh_skills.join("demo-skill").exists());
+
+        // 7. Delete preset
+        let deleted = execute_remote_preset_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            RemotePresetOp::Delete {
+                preset_id: preset_id.clone(),
+            },
+        )
+        .unwrap();
+        assert!(deleted.ok);
+        assert!(deleted.state_snapshot.presets.is_empty());
+        assert!(get_remote_presets(&manager_store, "dev-remote-e470c")
+            .unwrap()
+            .is_empty());
     }
 }

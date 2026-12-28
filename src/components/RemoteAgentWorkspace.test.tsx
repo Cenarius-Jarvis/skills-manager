@@ -9,11 +9,13 @@ import type { DevicesPage, DeviceWithStatus } from "../lib/tauri";
 const mocks = vi.hoisted(() => ({
   devicesCreateSignedInstruction: vi.fn(),
   devicesGetPage: vi.fn(),
+  devicesRemotePresetAction: vi.fn(),
 }));
 
 vi.mock("../lib/tauri", () => ({
   devicesCreateSignedInstruction: mocks.devicesCreateSignedInstruction,
   devicesGetPage: mocks.devicesGetPage,
+  devicesRemotePresetAction: mocks.devicesRemotePresetAction,
   getSettings: vi.fn().mockResolvedValue(null),
 }));
 vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
@@ -42,6 +44,7 @@ const deviceFixture: DeviceWithStatus = {
   authorized_agents: [
     { key: "codex", name: "Codex", root_path: "/home/user/.codex/skills" },
     { key: "hermes", name: "Hermes Agent", root_path: "/home/user/.hermes/skills" },
+    { key: "hermes-ppt-maker", name: "Hermes ppt-maker", root_path: "/home/user/.hermes/profiles/ppt-maker/skills" },
   ],
   direct_connection: {
     mode: "ssh_tunnel",
@@ -74,6 +77,16 @@ const deviceFixture: DeviceWithStatus = {
     "alpha-skill": "Alpha description",
     "beta-skill": "Beta description",
   },
+  presets: [
+    {
+      id: "rp-1",
+      name: "Work Flow",
+      description: "Work skills",
+      icon: "briefcase",
+      sort_order: 0,
+      skill_names: ["alpha-skill", "beta-skill"],
+    },
+  ],
 };
 
 describe("RemoteAgentWorkspace", () => {
@@ -94,7 +107,7 @@ describe("RemoteAgentWorkspace", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders all remote agents overview including 0-skill agents", async () => {
+  it("separates harness tools and hermes sub-agents in overview and renders preset bar", async () => {
     await act(async () =>
       root.render(
         <MemoryRouter>
@@ -109,16 +122,90 @@ describe("RemoteAgentWorkspace", () => {
     );
 
     expect(host.querySelector('[data-testid="remote-agent-overview"]')).not.toBeNull();
-    const codexCard = host.querySelector('[data-testid="remote-agent-card-codex"]');
-    const hermesCard = host.querySelector('[data-testid="remote-agent-card-hermes"]');
+    const harnessSection = host.querySelector('[data-testid="remote-overview-harness-section"]');
+    const hermesSection = host.querySelector('[data-testid="remote-overview-hermes-section"]');
+    expect(harnessSection).not.toBeNull();
+    expect(hermesSection).not.toBeNull();
+
+    const codexCard = harnessSection?.querySelector('[data-testid="remote-agent-card-codex"]');
+    const hermesCard = harnessSection?.querySelector('[data-testid="remote-agent-card-hermes"]');
+    const pptCard = hermesSection?.querySelector('[data-testid="remote-agent-card-hermes-ppt-maker"]');
     expect(codexCard?.textContent).toContain("Codex");
     expect(hermesCard?.textContent).toContain("Hermes Agent");
-    expect(hermesCard?.textContent).toContain("/home/user/.hermes/skills");
+    expect(pptCard?.textContent).toContain("ppt-maker");
+    expect(pptCard?.textContent).not.toContain("Hermes ppt-maker");
+
+    expect(host.querySelector('[data-testid="remote-overview-preset-bar"]')).not.toBeNull();
 
     await act(async () => {
       hermesCard?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(mockNavigate).toHaveBeenCalledWith("/global-workspace/hermes");
+  });
+
+  it("shows quick preset apply and undeploy pills in single-agent view", async () => {
+    const updatedPage: DevicesPage = {
+      channel: {
+        configured: false,
+        url_redacted: null,
+        branch: "skills-manager-devices",
+        local_device_id: "dev-win",
+        local_device_name: "win",
+        online_threshold_secs: 900,
+      },
+      devices: [deviceFixture],
+      instructions: [],
+    };
+    mocks.devicesRemotePresetAction.mockResolvedValue({
+      page: updatedPage,
+      preset_id: "rp-1",
+      applied: 1,
+      skipped: 1,
+      errors: [],
+    });
+    const onPageUpdated = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <MemoryRouter>
+          <RemoteAgentWorkspace
+            device={deviceFixture}
+            agentKey="codex"
+            loading={false}
+            onRefresh={async () => {}}
+            onPageUpdated={onPageUpdated}
+          />
+        </MemoryRouter>
+      )
+    );
+
+    const presetApplyBtn = host.querySelector<HTMLButtonElement>(
+      '[data-testid="remote-agent-preset-apply-rp-1"]'
+    );
+    expect(presetApplyBtn?.textContent).toContain("Work Flow");
+    expect(presetApplyBtn?.textContent).toContain("1/2");
+
+    await act(async () => {
+      presetApplyBtn?.click();
+    });
+    expect(mocks.devicesRemotePresetAction).toHaveBeenCalledWith("dev-e470c", {
+      op: "deploy_to_agents",
+      preset_id: "rp-1",
+      agent_keys: ["codex"],
+    });
+    expect(onPageUpdated).toHaveBeenCalledWith(updatedPage);
+
+    const presetUndeployBtn = host.querySelector<HTMLButtonElement>(
+      '[data-testid="remote-agent-preset-undeploy-rp-1"]'
+    );
+    await act(async () => {
+      presetUndeployBtn?.click();
+    });
+    expect(mocks.devicesRemotePresetAction).toHaveBeenCalledWith("dev-e470c", {
+      op: "undeploy_from_agents",
+      preset_id: "rp-1",
+      agent_keys: ["codex"],
+    });
   });
 
   it("filters skills and toggles link-local / remove with immediate page sync", async () => {

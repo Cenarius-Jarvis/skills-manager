@@ -19,6 +19,7 @@
   "sidebar": {
     "mySkills": "技能库",
     "globalWorkspace": "全局工作区",
+    "hermesAgents": "Hermes Agents",
     "installSkills": "安装 Skills",
     "backup": "备份",
     "presets": "Preset",
@@ -279,6 +280,8 @@
     "directAssigned": "已将「{{skill}}」分配给 {{agent}}",
     "directUnassigned": "已从 {{agent}} 移除「{{skill}}」",
     "directApplied": "已通过直连更新 {{agent}}。",
+    "harnessToolsSection": "Harness 工具",
+    "hermesAgentsSection": "Hermes Agents",
     "transport": {
       "ssh_tunnel": "SSH 隧道直连",
       "https_direct": "HTTPS 直连",
@@ -1155,6 +1158,25 @@
     "deleted": "Preset 已删除",
     "created": "Preset 已创建",
     "switched": "已切换到 \"{{name}}\""
+  },
+  "remotePreset": {
+    "applyToAgents": "应用到 Agent…",
+    "undeployFromAgents": "撤回…",
+    "modalTitle": "管理 Preset 部署 · {{name}}",
+    "modalHint": "勾选 {{device}} 上的目标 Harness 工具或 Hermes 子 Agent，将本 Preset 中的 {{count}} 个 Skill 批量应用或撤回。",
+    "selectAll": "全选全部",
+    "selectHermesOnly": "仅选 Hermes 子 Agent",
+    "clearSelection": "清空",
+    "applyButton": "应用 Preset",
+    "undeployButton": "从选中 Agent 撤回",
+    "deploySummary": "已应用到 {{agents}} 个 Agent（新增 {{applied}} 项，跳过 {{skipped}} 项）",
+    "undeploySummary": "已从 {{agents}} 个 Agent 撤回（移除 {{applied}} 项，跳过 {{skipped}} 项）",
+    "partialWarning": "{{count}} 项操作失败：{{first}}",
+    "directRequired": "请先配置直连通道，再编辑或部署远程 Preset。",
+    "noSkillsInPreset": "请先在当前 Preset 中启用至少一个 Skill。",
+    "noDeployedAgents": "尚未部署到任何 Agent",
+    "quickApplyHint": "点击立即应用 Preset 到 {{agent}}",
+    "quickUndeployHint": "从 {{agent}} 撤回本 Preset 的 Skill"
   },
   "platform": {
     "fileManager": {

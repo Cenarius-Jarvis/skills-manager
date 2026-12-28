@@ -57,6 +57,41 @@ export function mergeRemoteAgents(device: DeviceWithStatus): MergedRemoteAgent[]
     }));
 }
 
+export function isHermesProfileAgent(agent: MergedRemoteAgent): boolean {
+  return agent.key.startsWith("hermes-") && agent.key !== "hermes-shared";
+}
+
+export function getHermesProfileShortName(agent: MergedRemoteAgent): string {
+  const trimmedName = agent.displayName.trim();
+  if (/^hermes\s+/i.test(trimmedName)) {
+    const stripped = trimmedName.replace(/^hermes\s+/i, "").trim();
+    if (stripped) return stripped;
+  }
+  if (agent.key.startsWith("hermes-")) {
+    return agent.key.slice("hermes-".length) || trimmedName;
+  }
+  return trimmedName || agent.key;
+}
+
+export function partitionRemoteAgents(agents: MergedRemoteAgent[]): {
+  harnessAgents: MergedRemoteAgent[];
+  hermesProfileAgents: MergedRemoteAgent[];
+} {
+  const harnessAgents: MergedRemoteAgent[] = [];
+  const hermesProfileAgents: MergedRemoteAgent[] = [];
+  for (const agent of agents) {
+    if (isHermesProfileAgent(agent)) {
+      hermesProfileAgents.push(agent);
+    } else {
+      harnessAgents.push(agent);
+    }
+  }
+  hermesProfileAgents.sort((a, b) =>
+    getHermesProfileShortName(a).localeCompare(getHermesProfileShortName(b))
+  );
+  return { harnessAgents, hermesProfileAgents };
+}
+
 export type RemoteTransportKind =
   | "ssh_tunnel"
   | "https_direct"

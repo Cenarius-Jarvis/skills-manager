@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
+  Check,
   ChevronRight,
   Globe,
   LayoutGrid,
@@ -12,14 +13,20 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  X,
 } from "lucide-react";
 import * as api from "../lib/tauri";
-import type { DevicesPage, DeviceWithStatus } from "../lib/tauri";
+import type { DevicesPage, DeviceWithStatus, RemotePresetInfo } from "../lib/tauri";
 import {
+  getHermesProfileShortName,
   getRemoteTransportKind,
   isDirectConnectionEnabled,
+  isHermesProfileAgent,
   mergeRemoteAgents,
+  partitionRemoteAgents,
 } from "../lib/remoteAgents";
+import { getPresetIconOption } from "../lib/presetIcons";
+import { getErrorMessage } from "../lib/error";
 import { cn } from "../utils";
 import { AgentIcon } from "./AgentIcon";
 import { ToggleSwitch } from "./ToggleSwitch";
@@ -55,8 +62,20 @@ export function RemoteAgentWorkspace({
   const [search, setSearch] = useState("");
   const [filterTab, setFilterTab] = useState<FilterTab>("all");
   const [busySkill, setBusySkill] = useState<string | null>(null);
+  const [busyPresetId, setBusyPresetId] = useState<string | null>(null);
 
   const mergedAgents = useMemo(() => mergeRemoteAgents(device), [device]);
+  const { harnessAgents, hermesProfileAgents } = useMemo(
+    () => partitionRemoteAgents(mergedAgents),
+    [mergedAgents]
+  );
+  const remotePresets = useMemo(
+    () =>
+      [...(device.presets ?? [])].sort(
+        (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
+      ),
+    [device.presets]
+  );
   const transport = getRemoteTransportKind(device);
   const isDirect = isDirectConnectionEnabled(device);
   const transportBadgeClass = isDirect
@@ -148,57 +167,130 @@ export function RemoteAgentWorkspace({
     }
   };
 
+  const handleQuickPresetAction = async (
+    preset: RemotePresetInfo,
+    kind: "deploy" | "undeploy"
+  ) => {
+    if (!selectedAgent || !isDirect) return;
+    setBusyPresetId(preset.id);
+    try {
+      const res = await api.devicesRemotePresetAction(device.id, {
+        op: kind === "deploy" ? "deploy_to_agents" : "undeploy_from_agents",
+        preset_id: preset.id,
+        agent_keys: [selectedAgent.key],
+      });
+      onPageUpdated(res.page);
+      toast.success(
+        t(
+          kind === "deploy"
+            ? "remotePreset.deploySummary"
+            : "remotePreset.undeploySummary",
+          {
+            agents: 1,
+            applied: res.applied,
+            skipped: res.skipped,
+          }
+        )
+      );
+      if (res.errors.length > 0) {
+        toast.warning(
+          t("remotePreset.partialWarning", {
+            count: res.errors.length,
+            first: res.errors[0],
+          })
+        );
+      }
+    } catch (err) {
+      toast.error(getErrorMessage(err, t("common.error")));
+    } finally {
+      setBusyPresetId(null);
+    }
+  };
+
   if (!selectedAgent) {
     return (
       <div className="app-page" data-testid="remote-agent-overview">
-        <div className="app-page-header flex flex-wrap items-center justify-between gap-3 pb-3">
-          <div className="min-w-0 flex-1">
-            <h1 className="app-page-title flex items-center gap-2.5">
-              <Globe className="h-5 w-5 text-accent" />
-              {t("globalWorkspace.title")}
-              <span className="app-badge">{mergedAgents.length}</span>
-            </h1>
-            <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-muted">
-              <span className="inline-flex items-center gap-1">
-                <Monitor className="h-3.5 w-3.5" />
-                {device.name}
-              </span>
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]",
-                  transportBadgeClass
-                )}
-              >
-                {isDirect && <ShieldCheck className="h-3 w-3" />}
-                {t(`devices.transport.${transport}`)}
-              </span>
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]",
-                  device.online
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                    : "border-border-subtle bg-surface text-muted"
-                )}
-              >
-                {device.online ? t("devices.online") : t("devices.offline")}
-              </span>
+        <div className="app-page-header flex flex-col gap-2.5 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h1 className="app-page-title flex items-center gap-2.5">
+                <Globe className="h-5 w-5 text-accent" />
+                {t("globalWorkspace.title")}
+                <span className="app-badge">{mergedAgents.length}</span>
+              </h1>
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-muted">
+                <span className="inline-flex items-center gap-1">
+                  <Monitor className="h-3.5 w-3.5" />
+                  {device.name}
+                </span>
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]",
+                    transportBadgeClass
+                  )}
+                >
+                  {isDirect && <ShieldCheck className="h-3 w-3" />}
+                  {t(`devices.transport.${transport}`)}
+                </span>
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]",
+                    device.online
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                      : "border-border-subtle bg-surface text-muted"
+                  )}
+                >
+                  {device.online ? t("devices.online") : t("devices.offline")}
+                </span>
+              </div>
             </div>
+
+            <button
+              type="button"
+              className="app-button-secondary inline-flex items-center gap-2"
+              onClick={() => void onRefresh()}
+              disabled={loading}
+              data-testid="remote-workspace-refresh"
+            >
+              {loading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <RefreshCw className="h-4 w-4" />
+              )}
+              {t("devices.refresh")}
+            </button>
           </div>
 
-          <button
-            type="button"
-            className="app-button-secondary inline-flex items-center gap-2"
-            onClick={() => void onRefresh()}
-            disabled={loading}
-            data-testid="remote-workspace-refresh"
-          >
-            {loading ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <RefreshCw className="h-4 w-4" />
-            )}
-            {t("devices.refresh")}
-          </button>
+          {remotePresets.length > 0 && isDirect && (
+            <div
+              className="flex min-w-0 flex-wrap items-center gap-1.5"
+              data-testid="remote-overview-preset-bar"
+            >
+              <span className="shrink-0 text-[12px] text-muted">
+                {t("sidebar.presets")}
+              </span>
+              {remotePresets.map((preset) => {
+                const presetIcon = getPresetIconOption(preset);
+                const Icon = presetIcon.icon;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    data-testid={`remote-overview-preset-${preset.id}`}
+                    onClick={() => navigate(`/preset/${preset.id}`)}
+                    title={preset.description || preset.name}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border-subtle bg-surface px-2.5 py-0.5 text-[12px] font-medium text-secondary transition-colors hover:border-border hover:bg-surface-hover"
+                  >
+                    <Icon className={cn("h-3 w-3", presetIcon.colorClass)} />
+                    <span className="max-w-[140px] truncate">{preset.name}</span>
+                    <span className="text-[11px] text-muted tabular-nums">
+                      {preset.skill_names.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {mergedAgents.length === 0 ? (
@@ -216,46 +308,107 @@ export function RemoteAgentWorkspace({
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {mergedAgents.map((agent) => (
-              <button
-                key={agent.key}
-                type="button"
-                data-testid={`remote-agent-card-${agent.key}`}
-                onClick={() => navigate(`/global-workspace/${agent.key}`)}
-                className="app-panel group flex items-center gap-3 p-3.5 text-left transition-all hover:border-border hover:bg-surface-hover"
-              >
-                <AgentIcon
-                  agentKey={agent.key}
-                  displayName={agent.displayName}
-                  className="h-9 w-9 rounded-lg transition-colors group-hover:border-border"
-                />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-[13px] font-semibold text-secondary">
-                    {agent.displayName}
-                  </p>
-                  <p className="text-[12px] text-muted">
-                    {t("globalWorkspace.skillCount", {
-                      count: agent.deployedSkills.length,
-                    })}
-                  </p>
-                  {agent.rootPath && (
-                    <p
-                      className="truncate font-mono text-[11px] text-faint"
-                      title={agent.rootPath}
+          <div className="space-y-5 pb-6">
+            {harnessAgents.length > 0 && (
+              <section data-testid="remote-overview-harness-section">
+                <h2 className="mb-2 text-[12px] font-semibold uppercase tracking-wide text-muted">
+                  {t("devices.harnessToolsSection")}
+                </h2>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {harnessAgents.map((agent) => (
+                    <button
+                      key={agent.key}
+                      type="button"
+                      data-testid={`remote-agent-card-${agent.key}`}
+                      onClick={() => navigate(`/global-workspace/${agent.key}`)}
+                      className="app-panel group flex items-center gap-3 p-3.5 text-left transition-all hover:border-border hover:bg-surface-hover"
                     >
-                      {agent.rootPath}
-                    </p>
-                  )}
+                      <AgentIcon
+                        agentKey={agent.key}
+                        displayName={agent.displayName}
+                        className="h-9 w-9 rounded-lg transition-colors group-hover:border-border"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[13px] font-semibold text-secondary">
+                          {agent.displayName}
+                        </p>
+                        <p className="text-[12px] text-muted">
+                          {t("globalWorkspace.skillCount", {
+                            count: agent.deployedSkills.length,
+                          })}
+                        </p>
+                        {agent.rootPath && (
+                          <p
+                            className="truncate font-mono text-[11px] text-faint"
+                            title={agent.rootPath}
+                          >
+                            {agent.rootPath}
+                          </p>
+                        )}
+                      </div>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-faint transition-transform group-hover:translate-x-0.5" />
+                    </button>
+                  ))}
                 </div>
-                <ChevronRight className="h-4 w-4 shrink-0 text-faint transition-transform group-hover:translate-x-0.5" />
-              </button>
-            ))}
+              </section>
+            )}
+
+            {hermesProfileAgents.length > 0 && (
+              <section data-testid="remote-overview-hermes-section">
+                <h2 className="mb-2 text-[12px] font-semibold uppercase tracking-wide text-muted">
+                  {t("devices.hermesAgentsSection")}
+                </h2>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {hermesProfileAgents.map((agent) => {
+                    const shortName = getHermesProfileShortName(agent);
+                    return (
+                      <button
+                        key={agent.key}
+                        type="button"
+                        data-testid={`remote-agent-card-${agent.key}`}
+                        onClick={() => navigate(`/global-workspace/${agent.key}`)}
+                        title={agent.displayName}
+                        className="app-panel group flex items-center gap-3 p-3.5 text-left transition-all hover:border-border hover:bg-surface-hover"
+                      >
+                        <AgentIcon
+                          agentKey={agent.key}
+                          displayName={agent.displayName}
+                          className="h-9 w-9 rounded-lg transition-colors group-hover:border-border"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-[13px] font-semibold text-secondary">
+                            {shortName}
+                          </p>
+                          <p className="text-[12px] text-muted">
+                            {t("globalWorkspace.skillCount", {
+                              count: agent.deployedSkills.length,
+                            })}
+                          </p>
+                          {agent.rootPath && (
+                            <p
+                              className="truncate font-mono text-[11px] text-faint"
+                              title={agent.rootPath}
+                            >
+                              {agent.rootPath}
+                            </p>
+                          )}
+                        </div>
+                        <ChevronRight className="h-4 w-4 shrink-0 text-faint transition-transform group-hover:translate-x-0.5" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
           </div>
         )}
       </div>
     );
   }
+
+  const selectedAgentLabel = isHermesProfileAgent(selectedAgent)
+    ? getHermesProfileShortName(selectedAgent)
+    : selectedAgent.displayName;
 
   return (
     <div className="app-page" data-testid={`remote-agent-workspace-${selectedAgent.key}`}>
@@ -268,7 +421,7 @@ export function RemoteAgentWorkspace({
                 displayName={selectedAgent.displayName}
                 className="h-7 w-7 rounded-lg"
               />
-              {selectedAgent.displayName}
+              {selectedAgentLabel}
               <span className="app-badge" data-testid="remote-agent-deployed-count">
                 {counts.assigned}
               </span>
@@ -360,6 +513,88 @@ export function RemoteAgentWorkspace({
             </div>
           </div>
         </div>
+
+        {/* Preset quick-apply / undeploy pills */}
+        {remotePresets.length > 0 && isDirect && (
+          <div
+            className="flex min-w-0 flex-wrap items-center gap-1.5"
+            data-testid="remote-agent-preset-bar"
+          >
+            <span className="shrink-0 text-[12px] text-muted">
+              {t("sidebar.presets")}
+            </span>
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              {remotePresets.map((preset) => {
+                const presetIcon = getPresetIconOption(preset);
+                const Icon = presetIcon.icon;
+                const totalInPreset = preset.skill_names.length;
+                const deployedOfPreset = preset.skill_names.filter((name) =>
+                  deployedSet.has(name)
+                ).length;
+                const isActive =
+                  totalInPreset > 0 && deployedOfPreset === totalInPreset;
+                const isPartial =
+                  deployedOfPreset > 0 && deployedOfPreset < totalInPreset;
+                const isBusy = busyPresetId === preset.id;
+
+                return (
+                  <div
+                    key={preset.id}
+                    className="inline-flex shrink-0 items-center gap-0.5"
+                  >
+                    <button
+                      type="button"
+                      data-testid={`remote-agent-preset-apply-${preset.id}`}
+                      disabled={busyPresetId !== null || totalInPreset === 0}
+                      onClick={() => void handleQuickPresetAction(preset, "deploy")}
+                      title={t("remotePreset.quickApplyHint", {
+                        agent: selectedAgentLabel,
+                      })}
+                      className={cn(
+                        "inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] font-medium transition-colors disabled:opacity-50",
+                        isActive
+                          ? `${presetIcon.activeClass} ${presetIcon.colorClass}`
+                          : isPartial
+                            ? "border-amber-400/50 bg-amber-500/8 text-amber-600 hover:bg-amber-500/12 dark:text-amber-400"
+                            : "border-border-subtle text-faint hover:border-border hover:text-muted"
+                      )}
+                    >
+                      {isBusy ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Icon className="h-3 w-3" />
+                      )}
+                      <span className="max-w-[140px] truncate">{preset.name}</span>
+                      {isActive ? (
+                        <Check className="h-3 w-3 shrink-0" />
+                      ) : (
+                        <span className="rounded-full bg-surface-hover px-1.5 py-px text-[11px] font-semibold tabular-nums">
+                          {deployedOfPreset}/{totalInPreset}
+                        </span>
+                      )}
+                    </button>
+                    {deployedOfPreset > 0 && (
+                      <button
+                        type="button"
+                        data-testid={`remote-agent-preset-undeploy-${preset.id}`}
+                        disabled={busyPresetId !== null}
+                        onClick={() =>
+                          void handleQuickPresetAction(preset, "undeploy")
+                        }
+                        title={t("remotePreset.quickUndeployHint", {
+                          agent: selectedAgentLabel,
+                        })}
+                        className="rounded-full p-0.5 text-faint transition-colors hover:bg-red-500/10 hover:text-red-500 disabled:opacity-50"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Filter pills */}
         <div className="flex flex-wrap items-center gap-1.5">

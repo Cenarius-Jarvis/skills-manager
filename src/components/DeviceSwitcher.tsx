@@ -91,6 +91,12 @@ export function DeviceSwitcher() {
                 if (!existsLocally) {
                   navigate("/global-workspace");
                 }
+              } else if (location.pathname.startsWith("/preset/")) {
+                const presetId = location.pathname.slice("/preset/".length);
+                const existsLocally = app?.presets.some((p) => p.id === presetId) ?? false;
+                if (!existsLocally) {
+                  navigate("/my-skills");
+                }
               }
             }}
             className={cn(

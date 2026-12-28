@@ -1038,6 +1038,37 @@ export interface RemoteAgentInfo {
   root_path: string | null;
 }
 
+export interface RemotePresetInfo {
+  id: string;
+  name: string;
+  description: string | null;
+  icon: string | null;
+  sort_order: number;
+  skill_names: string[];
+}
+
+export type RemotePresetOp =
+  | { op: "create"; name: string; description?: string | null; icon?: string | null }
+  | {
+      op: "update";
+      preset_id: string;
+      name: string;
+      description?: string | null;
+      icon?: string | null;
+    }
+  | { op: "delete"; preset_id: string }
+  | { op: "set_skill"; preset_id: string; skill_name: string; included: boolean }
+  | { op: "deploy_to_agents"; preset_id: string; agent_keys: string[] }
+  | { op: "undeploy_from_agents"; preset_id: string; agent_keys: string[] };
+
+export interface RemotePresetActionResult {
+  page: DevicesPage;
+  preset_id: string | null;
+  applied: number;
+  skipped: number;
+  errors: string[];
+}
+
 export interface DirectConnectionTestResult {
   ok: boolean;
   latency_ms: number;
@@ -1060,6 +1091,7 @@ export interface DeviceWithStatus {
   authorized_agents?: RemoteAgentInfo[];
   direct_connection?: DirectConnectionView;
   skill_descriptions?: Record<string, string>;
+  presets?: RemotePresetInfo[];
 }
 
 export interface DeviceChannelStatus {
@@ -1104,6 +1136,15 @@ export const devicesTestDirectConnection = (
 
 export const devicesRefreshDeviceDirect = (deviceId: string) =>
   invoke<DevicesPage>("devices_refresh_device_direct", { deviceId });
+
+export const devicesRemotePresetAction = (
+  deviceId: string,
+  op: RemotePresetOp,
+) =>
+  invoke<RemotePresetActionResult>("devices_remote_preset_action", {
+    deviceId,
+    op,
+  });
 
 export const devicesSetChannelConfig = (url: string | null, branch?: string) =>
   invoke<void>("devices_set_channel_config", { url, branch });

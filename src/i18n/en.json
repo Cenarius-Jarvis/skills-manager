@@ -19,6 +19,7 @@
   "sidebar": {
     "mySkills": "Library",
     "globalWorkspace": "Global Workspace",
+    "hermesAgents": "Hermes Agents",
     "installSkills": "Install Skills",
     "backup": "Backup",
     "presets": "Presets",
@@ -279,6 +280,8 @@
     "directAssigned": "Assigned \"{{skill}}\" to {{agent}}",
     "directUnassigned": "Removed \"{{skill}}\" from {{agent}}",
     "directApplied": "Updated {{agent}} via direct connection.",
+    "harnessToolsSection": "Harness Tools",
+    "hermesAgentsSection": "Hermes Agents",
     "transport": {
       "ssh_tunnel": "SSH Tunnel",
       "https_direct": "HTTPS Direct",
@@ -1155,6 +1158,25 @@
     "deleted": "Preset deleted",
     "created": "Preset created",
     "switched": "Switched to \"{{name}}\""
+  },
+  "remotePreset": {
+    "applyToAgents": "Apply to Agents…",
+    "undeployFromAgents": "Undeploy…",
+    "modalTitle": "Manage Preset Deployment · {{name}}",
+    "modalHint": "Select target Harness tools or Hermes Agents on {{device}} to apply or undeploy the {{count}} skill(s) in this preset.",
+    "selectAll": "Select all",
+    "selectHermesOnly": "Hermes sub-agents only",
+    "clearSelection": "Clear",
+    "applyButton": "Apply Preset",
+    "undeployButton": "Undeploy from selected",
+    "deploySummary": "Applied to {{agents}} agent(s) ({{applied}} added, {{skipped}} skipped)",
+    "undeploySummary": "Undeployed from {{agents}} agent(s) ({{applied}} removed, {{skipped}} skipped)",
+    "partialWarning": "{{count}} item(s) failed: {{first}}",
+    "directRequired": "Configure a direct connection to edit or deploy remote presets.",
+    "noSkillsInPreset": "Enable skills in this preset first before deploying to agents.",
+    "noDeployedAgents": "Not deployed to any agent",
+    "quickApplyHint": "Click to apply preset to {{agent}}",
+    "quickUndeployHint": "Remove preset skills from {{agent}}"
   },
   "platform": {
     "fileManager": {

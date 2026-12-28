@@ -50,6 +50,16 @@ pub struct DeviceWithStatus {
     pub authorized_agents: Vec<device_direct::RemoteAgentInfo>,
     pub direct_connection: device_direct::DirectConnectionView,
     pub skill_descriptions: std::collections::HashMap<String, String>,
+    pub presets: Vec<device_direct::RemotePresetInfo>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemotePresetActionResult {
+    pub page: DevicesPage,
+    pub preset_id: Option<String>,
+    pub applied: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,6 +131,7 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             device_direct::get_direct_view(store, &row.id).map_err(AppError::db)?;
         let skill_descriptions =
             device_direct::get_skill_descriptions(store, &row.id).map_err(AppError::db)?;
+        let presets = device_direct::get_remote_presets(store, &row.id).map_err(AppError::db)?;
         let name = if row.name == row.id {
             sources.iter().find(|source| source.device_id.as_deref() == Some(row.id.as_str()))
                 .map(|source| source.name.clone()).unwrap_or(row.name)
@@ -139,6 +150,7 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             authorized_agents,
             direct_connection,
             skill_descriptions,
+            presets,
         });
     }
     let instructions = crate::core::device_receipts::published_requests(store).map_err(AppError::db)?;
@@ -454,6 +466,30 @@ pub async fn devices_refresh_device_direct(
         let mut page = build_page(&store)?;
         page.snapshot_warnings = Some(Vec::new());
         Ok(page)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_remote_preset_action(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    op: device_direct::RemotePresetOp,
+) -> Result<RemotePresetActionResult, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = device_direct::execute_remote_preset_op(&store, &tunnels, &device_id, op)
+            .map_err(AppError::network)?;
+        let page = build_page(&store)?;
+        Ok(RemotePresetActionResult {
+            page,
+            preset_id: resp.preset_id,
+            applied: resp.applied,
+            skipped: resp.skipped,
+            errors: resp.errors,
+        })
     })
     .await?
 }

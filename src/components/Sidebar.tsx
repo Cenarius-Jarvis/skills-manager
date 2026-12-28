@@ -21,7 +21,13 @@ import { toast } from "sonner";
 import { cn } from "../utils";
 import { useApp } from "../context/AppContext";
 import { useOptionalDeviceView } from "../context/DeviceViewContext";
-import { mergeRemoteAgents } from "../lib/remoteAgents";
+import {
+  getHermesProfileShortName,
+  isDirectConnectionEnabled,
+  mergeRemoteAgents,
+  partitionRemoteAgents,
+} from "../lib/remoteAgents";
+import { getErrorMessage } from "../lib/error";
 import { DeviceSwitcher } from "./DeviceSwitcher";
 import { CreatePresetDialog } from "./CreatePresetDialog";
 import { RenamePresetDialog } from "./RenamePresetDialog";
@@ -52,7 +58,7 @@ export function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
   const { presets, closeSkillDetail, refreshPresets, refreshManagedSkills, projects, refreshProjects, tools, managedSkills, appUpdate } = useApp();
-  const { view: deviceView, devicesPage } = useOptionalDeviceView();
+  const { view: deviceView, devicesPage, setDevicesPage } = useOptionalDeviceView();
   const activeRemoteDevice =
     deviceView !== "local"
       ? devicesPage?.devices.find((d) => d.id === deviceView) ?? null
@@ -61,6 +67,20 @@ export function Sidebar() {
     () => (activeRemoteDevice ? mergeRemoteAgents(activeRemoteDevice) : []),
     [activeRemoteDevice]
   );
+  const { harnessAgents, hermesProfileAgents } = useMemo(
+    () => partitionRemoteAgents(remoteAgents),
+    [remoteAgents]
+  );
+  const remotePresets = useMemo(
+    () =>
+      [...(activeRemoteDevice?.presets ?? [])].sort(
+        (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
+      ),
+    [activeRemoteDevice]
+  );
+  const remoteDirectEnabled = activeRemoteDevice
+    ? isDirectConnectionEnabled(activeRemoteDevice)
+    : false;
   const [showCreate, setShowCreate] = useState(false);
   const [showAddProject, setShowAddProject] = useState(false);
   const [renameTarget, setRenameTarget] = useState<{ id: string; name: string; icon?: string | null; description?: string | null } | null>(null);
@@ -74,6 +94,7 @@ export function Sidebar() {
   const projectReorderQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [presetsOpen, setPresetsOpen] = useState(true);
   const [projectsOpen, setProjectsOpen] = useState(true);
+  const [hermesAgentsOpen, setHermesAgentsOpen] = useState(true);
   const [globalWorkspaceOpen, setGlobalWorkspaceOpen] = useState(true);
 
   const globalSkillsByAgent = useMemo(() => {
@@ -163,6 +184,25 @@ export function Sidebar() {
   };
 
   const handleCreatePreset = async (name: string, description?: string, icon?: string) => {
+    if (activeRemoteDevice) {
+      try {
+        const res = await api.devicesRemotePresetAction(activeRemoteDevice.id, {
+          op: "create",
+          name,
+          description: description || null,
+          icon: icon || null,
+        });
+        setDevicesPage(res.page);
+        if (res.preset_id) {
+          handleSwitchPreset(res.preset_id);
+        }
+        toast.success(t("preset.created"));
+      } catch (err) {
+        toast.error(getErrorMessage(err, t("common.error")));
+        throw err;
+      }
+      return;
+    }
     const created = await api.createPreset(name, description, icon);
     await refreshPresets();
     // It is empty: open it to pick its skills.
@@ -172,6 +212,25 @@ export function Sidebar() {
 
   const handleRenamePreset = async (newName: string, icon?: string, description?: string) => {
     if (!renameTarget) return;
+    if (activeRemoteDevice) {
+      const preset = remotePresets.find((s) => s.id === renameTarget.id);
+      if (!preset) return;
+      try {
+        const res = await api.devicesRemotePresetAction(activeRemoteDevice.id, {
+          op: "update",
+          preset_id: renameTarget.id,
+          name: newName,
+          description: description || null,
+          icon: icon || preset.icon || null,
+        });
+        setDevicesPage(res.page);
+        toast.success(t("preset.updated"));
+      } catch (err) {
+        toast.error(getErrorMessage(err, t("common.error")));
+        throw err;
+      }
+      return;
+    }
     const preset = presets.find((s) => s.id === renameTarget.id);
     if (!preset) return;
     await api.updatePreset(
@@ -186,6 +245,24 @@ export function Sidebar() {
 
   const handleDeletePreset = async () => {
     if (!deleteTarget) return;
+    if (activeRemoteDevice) {
+      const deletedId = deleteTarget.id;
+      try {
+        const res = await api.devicesRemotePresetAction(activeRemoteDevice.id, {
+          op: "delete",
+          preset_id: deletedId,
+        });
+        setDevicesPage(res.page);
+        if (location.pathname === `/preset/${deletedId}`) {
+          navigate("/my-skills");
+        }
+        toast.success(t("preset.deleted"));
+      } catch (err) {
+        toast.error(getErrorMessage(err, t("common.error")));
+        throw err;
+      }
+      return;
+    }
     await api.deletePreset(deleteTarget.id);
     await Promise.all([refreshPresets(), refreshManagedSkills()]);
     toast.success(t("preset.deleted"));
@@ -306,11 +383,11 @@ export function Sidebar() {
                 );
               })()}
               {activeRemoteDevice ? (
-                remoteAgents.length === 0 ? (
+                harnessAgents.length === 0 && hermesProfileAgents.length === 0 ? (
                   <p className="px-5 py-1.5 text-[12px] text-faint">{t("devices.noKnownAgents")}</p>
                 ) : (
                   <div className="space-y-0.5" data-testid="sidebar-remote-agents">
-                    {remoteAgents.map((agent) => {
+                    {harnessAgents.map((agent) => {
                       const count = agent.deployedSkills.length;
                       const isActive = location.pathname === `/global-workspace/${agent.key}`;
                       return (
@@ -428,6 +505,199 @@ export function Sidebar() {
                     )}
                   </Droppable>
                 </DragDropContext>
+              )}
+            </>
+          )}
+
+          {activeRemoteDevice && (
+            <>
+              {hermesProfileAgents.length > 0 && (
+                <>
+                  <div className="mx-0.5 mt-3.5 mb-2.5 border-t border-border-subtle" />
+
+                  {/* ── Hermes Agents ── */}
+                  <div className="mb-1.5 px-2.5 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setHermesAgentsOpen((v) => !v)}
+                      className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none"
+                    >
+                      {hermesAgentsOpen
+                        ? <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
+                        : <ChevronRight className="h-3 w-3 shrink-0 text-faint" />}
+                      <span className="truncate text-[12px] font-semibold tracking-[0.01em] text-muted whitespace-nowrap">
+                        {t("sidebar.hermesAgents")}
+                      </span>
+                    </button>
+                  </div>
+                  {hermesAgentsOpen && (
+                    <div className="space-y-0.5" data-testid="sidebar-remote-hermes-agents">
+                      {hermesProfileAgents.map((agent) => {
+                        const count = agent.deployedSkills.length;
+                        const shortName = getHermesProfileShortName(agent);
+                        const isActive = location.pathname === `/global-workspace/${agent.key}`;
+                        return (
+                          <button
+                            key={agent.key}
+                            type="button"
+                            data-testid={`sidebar-remote-agent-${agent.key}`}
+                            onClick={() => navigate(`/global-workspace/${agent.key}`)}
+                            title={agent.displayName}
+                            className={cn(
+                              "group flex w-full items-center gap-2 rounded-md px-2.5 py-[7px] text-left text-[14px] leading-5 transition-colors outline-none",
+                              isActive
+                                ? "bg-surface-active font-medium text-primary"
+                                : "text-tertiary hover:bg-surface-hover hover:text-secondary"
+                            )}
+                          >
+                            <AgentIcon
+                              agentKey={agent.key}
+                              displayName={agent.displayName}
+                              className={cn(
+                                "h-[20px] w-[20px] rounded-[4px] border transition-colors",
+                                isActive ? "border-accent/30 bg-accent/10" : "group-hover:border-border"
+                              )}
+                            />
+                            <span className="flex-1 truncate">{shortName}</span>
+                            <span className="ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end">
+                              <span
+                                className={cn(
+                                  "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                  isActive
+                                    ? "bg-accent-bg text-accent-light"
+                                    : count > 0
+                                      ? "bg-surface-hover text-muted"
+                                      : "bg-surface text-faint"
+                                )}
+                              >
+                                {count}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+
+              <div className="mx-0.5 mt-3.5 mb-2.5 border-t border-border-subtle" />
+
+              {/* ── Remote Presets ── */}
+              <div className="mb-1.5 px-2.5 flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPresetsOpen((v) => !v)}
+                  className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none"
+                >
+                  {presetsOpen
+                    ? <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
+                    : <ChevronRight className="h-3 w-3 shrink-0 text-faint" />}
+                  <span className="truncate text-[12px] font-semibold tracking-[0.01em] text-muted whitespace-nowrap">
+                    {t("sidebar.presets")}
+                  </span>
+                </button>
+              </div>
+              {presetsOpen && (
+                <>
+                  <div className="space-y-0.5" data-testid="sidebar-remote-presets">
+                    {remotePresets.map((preset) => {
+                      const isActive = location.pathname === `/preset/${preset.id}`;
+                      const presetIcon = getPresetIconOption(preset);
+                      const PresetIcon = presetIcon.icon;
+                      const skillCount = preset.skill_names.length;
+                      return (
+                        <div
+                          key={preset.id}
+                          className={cn(
+                            "group relative flex items-center rounded-md transition-colors",
+                            isActive ? "bg-surface-active" : "hover:bg-surface-hover"
+                          )}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`sidebar-remote-preset-${preset.id}`}
+                            onClick={() => handleSwitchPreset(preset.id)}
+                            title={preset.description || undefined}
+                            className={cn(
+                              "flex min-w-0 flex-1 items-center gap-2 px-2.5 py-[7px] text-left text-[14px] leading-5 outline-none",
+                              isActive ? "font-medium text-primary" : "text-tertiary group-hover:text-secondary"
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-[4px] border",
+                                isActive
+                                  ? `${presetIcon.activeClass} ${presetIcon.colorClass}`
+                                  : "border-border bg-surface text-muted group-hover:border-border group-hover:text-tertiary"
+                              )}
+                            >
+                              <PresetIcon className="h-3 w-3" />
+                            </span>
+                            <span className="flex-1 truncate">{preset.name}</span>
+                            <span
+                              className={cn(
+                                "ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end",
+                                remoteDirectEnabled && "group-hover:hidden"
+                              )}
+                            >
+                              {skillCount > 0 && (
+                                <span
+                                  className={cn(
+                                    "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                    isActive
+                                      ? "bg-accent-bg text-accent-light"
+                                      : "bg-surface-hover text-muted"
+                                  )}
+                                >
+                                  {skillCount}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                          {remoteDirectEnabled && (
+                            <div
+                              className={cn(
+                                "absolute right-1 flex items-center rounded-md invisible opacity-0 transition-opacity group-hover:visible group-hover:opacity-100",
+                                isActive ? "bg-surface-active" : "bg-surface-hover"
+                              )}
+                            >
+                              <button
+                                type="button"
+                                data-testid={`sidebar-remote-preset-rename-${preset.id}`}
+                                onClick={(event) => handleRenameClick(event, preset)}
+                                className="rounded-md p-1 text-faint transition hover:text-secondary"
+                                title={t("common.edit")}
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`sidebar-remote-preset-delete-${preset.id}`}
+                                onClick={(event) => handleDeleteClick(event, preset)}
+                                className="rounded-md p-1 text-faint transition hover:text-red-600 dark:hover:text-red-400"
+                                title={t("common.delete")}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="sidebar-remote-create-preset"
+                    disabled={!remoteDirectEnabled}
+                    title={!remoteDirectEnabled ? t("remotePreset.directRequired") : undefined}
+                    onClick={() => setShowCreate(true)}
+                    className="flex items-center gap-2 px-2.5 py-[7px] mt-1 rounded-md text-[14px] leading-5 text-muted hover:text-secondary hover:bg-surface-hover transition-colors w-full outline-none disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {t("sidebar.newPreset")}
+                  </button>
+                </>
               )}
             </>
           )}
