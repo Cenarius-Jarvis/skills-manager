@@ -8,10 +8,11 @@ function message(err: unknown): string {
   return String(err);
 }
 
-export function RemoteSkillWorkspace({ device, onConfigure, onQueued }: {
+export function RemoteSkillWorkspace({ device, onConfigure, onQueued, hideWhenUnbound = false }: {
   device: api.DeviceWithStatus;
   onConfigure: () => void;
   onQueued: () => void;
+  hideWhenUnbound?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const [sources, setSources] = useState<api.RepositorySource[] | null>(null);
@@ -146,6 +147,10 @@ export function RemoteSkillWorkspace({ device, onConfigure, onQueued }: {
   const cachedSkills = (snapshot?.skills ?? []).filter((entry) =>
     [entry.name, entry.path, entry.description ?? ""].some((value) => value.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())),
   );
+
+  if (hideWhenUnbound && !error && (sources === null || sources.length === 0)) {
+    return null;
+  }
 
   return (
     <section className="app-panel space-y-4 p-4" aria-label={t("remoteWorkspace.title")}>

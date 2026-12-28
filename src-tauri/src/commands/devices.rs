@@ -11,7 +11,9 @@ use crate::core::audit_log::AuditDraft;
 use crate::core::device_direct;
 use crate::core::device_envelope::MessageKind;
 use crate::core::device_identity;
-use crate::core::devices::{self, DeviceInstruction, DeviceInstructionRow, DeviceManifest};
+use crate::core::devices::{self, DeviceInstructionRow};
+#[cfg(test)]
+use crate::core::devices::{DeviceInstruction, DeviceManifest};
 use crate::core::signed_channel;
 use crate::core::error::AppError;
 use crate::core::skill_store::SkillStore;
@@ -165,26 +167,9 @@ fn refresh_channel_with_tunnels(
     tunnels: &SshTunnelManager,
 ) -> Result<DevicesPage, AppError> {
     let direct_ids = device_direct::list_direct_device_ids(store).map_err(AppError::db)?;
-    let channel_url = devices::channel_url(store);
-
-    if channel_url.is_none() && direct_ids.is_empty() {
-        return Err(AppError::invalid_input("Device channel is not configured"));
-    }
-
     let mut warnings = Vec::new();
-    if let Some(url) = channel_url {
-        let branch = devices::channel_branch(store);
-        let snapshot =
-            with_retry(|| devices::fetch_channel_snapshot(&url, &branch)).map_err(git_err)?;
-        let summary = devices::import_snapshot(store, &snapshot).map_err(|e| AppError::db(e))?;
-        warnings.extend(summary.warnings);
 
-        for device_id in &direct_ids {
-            if let Err(err) = device_direct::refresh_device_direct(store, tunnels, device_id) {
-                warnings.push(format!("direct refresh {device_id}: {err:#}"));
-            }
-        }
-    } else {
+    if !direct_ids.is_empty() {
         let mut successes = 0usize;
         let mut last_err = None;
         for device_id in &direct_ids {
@@ -201,6 +186,14 @@ fn refresh_channel_with_tunnels(
                 return Err(AppError::network(err));
             }
         }
+    } else if let Some(url) = devices::channel_url(store) {
+        let branch = devices::channel_branch(store);
+        let snapshot =
+            with_retry(|| devices::fetch_channel_snapshot(&url, &branch)).map_err(git_err)?;
+        let summary = devices::import_snapshot(store, &snapshot).map_err(|e| AppError::db(e))?;
+        warnings.extend(summary.warnings);
+    } else {
+        return Err(AppError::invalid_input("No direct-connected devices configured"));
     }
 
     let mut page = build_page(store)?;
@@ -229,6 +222,7 @@ pub fn set_channel_config_internal(
     devices::set_channel_config(store, url.as_deref(), branch.as_deref()).map_err(input_err)
 }
 
+#[cfg(test)]
 fn manifest_from_row(row: &devices::DeviceRow) -> DeviceManifest {
     DeviceManifest {
         schema: devices::DEVICE_PROTOCOL_VERSION,
@@ -264,17 +258,6 @@ pub fn add_device_internal(
             .ok()
             .detail(format!("device {} registered", row.id)),
     );
-
-    // Publish the identity so the device (and its executor) can see the
-    // registration even before this app refreshes again. A channel failure
-    // does not undo the local registration: the next successful publish
-    // (any instruction) carries the manifest along.
-    if let Some(url) = devices::channel_url(store) {
-        let branch = devices::channel_branch(store);
-        let manifest = manifest_from_row(&row);
-        with_retry(|| devices::publish_instructions(&url, &branch, Some(&manifest), &[]))
-            .map_err(git_err)?;
-    }
     Ok(row)
 }
 

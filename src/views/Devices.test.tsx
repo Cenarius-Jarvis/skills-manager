@@ -82,7 +82,6 @@ const tauri = vi.hoisted(() => ({
 
 vi.mock("../lib/tauri", () => tauri);
 vi.mock("../components/RepositorySources", () => ({ RepositorySources: () => null }));
-vi.mock("../components/DeviceWorkerSettings", () => ({ DeviceWorkerSettings: () => null }));
 
 let container: HTMLDivElement;
 let root: Root;
@@ -106,6 +105,11 @@ describe("Devices page", () => {
     tauri.devicesGetPage.mockResolvedValue(pageFixture);
     tauri.devicesCreateSignedInstruction.mockResolvedValue(pageFixture.instructions[0]);
     await act(async () => root.render(<Devices />));
+    const details = container.querySelector<HTMLDetailsElement>('[data-testid="instruct-details-dev-1"]');
+    expect(details).not.toBeNull();
+    await act(async () => {
+      details!.querySelector("summary")?.click();
+    });
     const button = container.querySelector<HTMLButtonElement>('[data-testid="instruct-submit-dev-1"]');
     const hint = container.querySelector<HTMLElement>('#instruct-hint-dev-1');
     expect(button?.disabled).toBe(false);
@@ -129,12 +133,21 @@ describe("Devices page", () => {
     expect(tauri.devicesCreateInstruction).not.toHaveBeenCalled();
   });
 
-  it("renders reported device skills and instruction states without claiming unreported success", async () => {
+  it("renders reported device skills and instruction states without channel residue", async () => {
     tauri.devicesGetPage.mockResolvedValue(pageFixture);
     await act(async () => root.render(<Devices />));
 
-    // Device identity and online state come from the report…
+    // No GitHub channel setup form or snapshot notice should ever render.
+    expect(container.querySelector('[data-testid="devices-not-configured"]')).toBeNull();
+    expect(container.querySelector('[data-testid="channel-url-input"]')).toBeNull();
+    expect(container.querySelector('[data-testid="device-snapshot-notice"]')).toBeNull();
+
+    // Device identity, unconfigured transport prompt, and online state come from the projection.
     expect(container.querySelector('[data-testid="device-dev-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="device-transport-dev-1"]')?.textContent)
+      .toContain("devices.transport.unconfigured");
+    expect(container.querySelector('[data-testid="device-direct-prompt-dev-1"]')?.textContent)
+      .toContain("devices.directNotConfiguredInline");
     expect(container.querySelector('[data-testid="device-online-true"]')).not.toBeNull();
     // …and so does the per-agent skill record.
     expect(container.textContent).toContain("lab-box");
@@ -145,61 +158,67 @@ describe("Devices page", () => {
     // success state, and the request list is present.
     const badge = container.querySelector<HTMLElement>('[data-testid="instruction-inst-1"] [data-state]');
     expect(badge?.getAttribute("data-state")).toBe("success");
+    // Identity pairing card stays intact.
+    expect(container.querySelector('[data-testid="device-identity-card"]')).not.toBeNull();
   });
 
-  it("shows snapshot warnings without discarding previously reported device records", async () => {
-    tauri.devicesGetPage.mockResolvedValue(pageFixture);
-    tauri.devicesRefreshChannel.mockResolvedValue({
+  it("enables header sync when at least one direct device exists and surfaces sync errors", async () => {
+    const directPage: DevicesPage = {
       ...pageFixture,
-      snapshot_warnings: ["state report for fixture is malformed"],
-    });
+      channel: { ...pageFixture.channel, configured: false },
+      devices: [
+        {
+          ...pageFixture.devices[0],
+          direct_connection: {
+            mode: "ssh_tunnel",
+            ssh_host: "E470C",
+            ssh_port: null,
+            remote_port: 17420,
+            base_url: null,
+            has_token: false,
+            insecure_skip_tls_verify: false,
+          },
+        },
+      ],
+    };
+    tauri.devicesGetPage.mockResolvedValue(directPage);
+    tauri.devicesRefreshChannel
+      .mockResolvedValueOnce({ ...directPage, snapshot_warnings: [] })
+      .mockRejectedValueOnce({ message: "direct tunnel unavailable" });
     await act(async () => root.render(<Devices />));
-    expect(container.querySelector('[data-testid="device-snapshot-notice"]')?.textContent)
-      .toContain("devices.channelNotChecked");
+
+    const refreshBtn = container.querySelector<HTMLButtonElement>('[data-testid="devices-refresh"]')!;
+    expect(refreshBtn.disabled).toBe(false);
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-testid="devices-refresh"]')!.click();
+      refreshBtn.click();
     });
-    const notice = container.querySelector('[data-testid="device-snapshot-notice"]');
-    expect(notice?.getAttribute("role")).toBe("alert");
-    expect(notice?.textContent).toContain("devices.channelIncomplete");
-    expect(notice?.textContent).toContain("state report for fixture is malformed");
+    expect(tauri.devicesRefreshChannel).toHaveBeenCalledOnce();
     expect(container.querySelector('[data-testid="device-dev-1"]')?.textContent)
       .toContain("demo-skill");
-  });
-
-  it("distinguishes a clean successful refresh from a failed later refresh", async () => {
-    tauri.devicesGetPage.mockResolvedValue(pageFixture);
-    tauri.devicesRefreshChannel.mockResolvedValueOnce({ ...pageFixture, snapshot_warnings: [] })
-      .mockRejectedValueOnce({ message: "channel unavailable" });
-    await act(async () => root.render(<Devices />));
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-testid="devices-refresh"]')!.click();
-    });
-    expect(container.querySelector('[data-testid="device-snapshot-notice"]')?.textContent)
-      .toContain("devices.channelNoWarnings");
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-testid="devices-refresh"]')!.click();
+      refreshBtn.click();
     });
     expect(container.querySelector('[data-testid="devices-error"]')?.textContent)
-      .toContain("channel unavailable");
+      .toContain("direct tunnel unavailable");
     expect(container.querySelector('[data-testid="devices-error"]')?.textContent)
       .toContain("devices.refreshFailed");
     expect(container.querySelector('[data-testid="device-dev-1"]')).not.toBeNull();
   });
 
-  it("shows the channel setup form while the channel is unconfigured", async () => {
+  it("always renders add-device and device cards even when channel.configured is false", async () => {
     tauri.devicesGetPage.mockResolvedValue({
       ...pageFixture,
       channel: { ...pageFixture.channel, configured: false },
     });
     await act(async () => root.render(<Devices />));
 
-    const panel = container.querySelector('[data-testid="devices-not-configured"]');
-    expect(panel).not.toBeNull();
-    expect(panel!.querySelector('[data-testid="channel-url-input"]')).not.toBeNull();
-    expect(panel!.querySelector('[data-testid="channel-save"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="devices-not-configured"]')).toBeNull();
+    expect(container.querySelector('[data-testid="channel-url-input"]')).toBeNull();
+    expect(container.querySelector('[data-testid="add-device-name"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="device-dev-1"]')).not.toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="devices-refresh"]')?.disabled).toBe(true);
   });
 
   it("surfaces fetch errors instead of rendering an empty page", async () => {

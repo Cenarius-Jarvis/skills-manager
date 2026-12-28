@@ -61,11 +61,11 @@ export type RemoteTransportKind =
   | "ssh_tunnel"
   | "https_direct"
   | "http_direct"
-  | "github_channel";
+  | "unconfigured";
 
 export function getRemoteTransportKind(device: DeviceWithStatus): RemoteTransportKind {
   const dc = device.direct_connection;
-  if (!dc || dc.mode === "disabled") return "github_channel";
+  if (!dc || dc.mode === "disabled") return "unconfigured";
   if (dc.mode === "ssh_tunnel") return "ssh_tunnel";
   return dc.base_url?.startsWith("https://") ? "https_direct" : "http_direct";
 }

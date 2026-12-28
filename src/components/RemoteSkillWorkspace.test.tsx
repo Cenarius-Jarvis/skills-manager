@@ -52,3 +52,25 @@ it("opens a cached skill while its background refresh is offline", async () => {
     vi.unstubAllGlobals();
   }
 });
+
+it("hides unbound workspace banner when hideWhenUnbound is true", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const device: DeviceWithStatus = {
+    id: "dev-remote", name: "E470C", platform: "linux", created_at: 1,
+    last_seen_at: null, online: true, skill_records: [],
+  };
+  backend.repositorySourcesList.mockResolvedValue([]);
+  try {
+    await act(async () => root.render(
+      <RemoteSkillWorkspace device={device} onConfigure={() => {}} onQueued={() => {}} hideWhenUnbound />
+    ));
+    expect(host.innerHTML).toBe("");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

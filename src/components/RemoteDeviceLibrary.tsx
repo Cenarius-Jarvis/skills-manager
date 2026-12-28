@@ -52,7 +52,6 @@ export function RemoteDeviceLibrary({
   instructions,
   loading,
   error,
-  snapshotWarnings,
   onRefresh,
 }: {
   device: DeviceWithStatus;
@@ -258,6 +257,7 @@ export function RemoteDeviceLibrary({
         device={device}
         onConfigure={() => navigate("/devices")}
         onQueued={onRefresh}
+        hideWhenUnbound
       />
 
       {error && (
@@ -271,28 +271,18 @@ export function RemoteDeviceLibrary({
 
       {!isDirect && (
         <div
-          className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-700 dark:text-amber-300"
-          role={snapshotWarnings?.length ? "alert" : "status"}
-          data-testid="remote-snapshot-notice"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface px-4 py-3 text-[13px] text-secondary"
+          role="status"
+          data-testid="remote-direct-required"
         >
-          <p>{t("devices.cachedProjectionNotice")}</p>
-          <p className="mt-1" data-testid="remote-report-authenticity">
-            {t("devices.reportUnauthenticated")}
-          </p>
-          {snapshotWarnings == null ? (
-            <p className="mt-1">{t("devices.channelNotChecked")}</p>
-          ) : snapshotWarnings.length > 0 ? (
-            <>
-              <p className="mt-1 font-medium">{t("devices.channelIncomplete")}</p>
-              <ul className="mt-1 list-inside list-disc">
-                {snapshotWarnings.map((warning, index) => (
-                  <li key={index}>{warning}</li>
-                ))}
-              </ul>
-            </>
-          ) : (
-            <p className="mt-1">{t("devices.channelNoWarnings")}</p>
-          )}
+          <span>{t("devices.directNotConfiguredNotice")}</span>
+          <button
+            type="button"
+            className="app-button-secondary shrink-0"
+            onClick={() => navigate("/devices")}
+          >
+            {t("devices.directConfig.configure")}
+          </button>
         </div>
       )}
 

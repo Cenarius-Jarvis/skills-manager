@@ -44,12 +44,14 @@ const directPage = () => ({
 });
 
 function Probe() {
-  const { devicesPage, refreshDevices, devicesError, setView } = useDeviceView();
+  const { devicesPage, refreshDevices, devicesError, devicesLoading, setView } = useDeviceView();
   return <div>
     <span data-testid="device">{devicesPage?.devices[0]?.name ?? "none"}</span>
     <span data-testid="error">{devicesError ?? ""}</span>
+    <span data-testid="loading">{String(devicesLoading)}</span>
     <button data-testid="refresh-btn" onClick={() => void refreshDevices()}>refresh</button>
     <button data-testid="switch-direct" onClick={() => setView("remote-direct")}>switch</button>
+    <button data-testid="switch-local" onClick={() => setView("local")}>local</button>
   </div>;
 }
 
@@ -67,6 +69,7 @@ describe("remote device refresh", () => {
     root = createRoot(host);
   });
   afterEach(async () => {
+    vi.useRealTimers();
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
@@ -101,5 +104,61 @@ describe("remote device refresh", () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="switch-direct"]')!.click());
     expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledWith("remote-direct");
     expect(host.querySelector('[data-testid="device"]')?.textContent).toBe("E470C Live");
+  });
+  it("silently polls every 15s and on window focus (throttled) while viewing a direct device, and stops on local", async () => {
+    vi.useFakeTimers();
+    const initial = directPage();
+    const live1 = { ...initial, devices: [{ ...initial.devices[0], name: "E470C Live 1" }] };
+    const live2 = { ...initial, devices: [{ ...initial.devices[0], name: "E470C Live 2" }] };
+    const live3 = { ...initial, devices: [{ ...initial.devices[0], name: "E470C Live 3" }] };
+    api.devicesGetPage.mockResolvedValue(initial);
+    api.devicesRefreshDeviceDirect
+      .mockResolvedValueOnce(live1)
+      .mockResolvedValueOnce(live2)
+      .mockRejectedValueOnce(new Error("transient blip"))
+      .mockResolvedValueOnce(live3);
+
+    await act(async () => root.render(<DeviceViewProvider><Probe /></DeviceViewProvider>));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="switch-direct"]')!.click());
+    expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="device"]')?.textContent).toBe("E470C Live 1");
+
+    // Window focus within 3s should be throttled.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledTimes(1);
+
+    // Advance 15s -> silent background poll runs without flipping devicesLoading.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[data-testid="device"]')?.textContent).toBe("E470C Live 2");
+    expect(host.querySelector('[data-testid="loading"]')?.textContent).toBe("false");
+
+    // Next 15s poll fails silently -> does not clobber devicesError.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledTimes(3);
+    expect(host.querySelector('[data-testid="error"]')?.textContent).toBe("");
+    expect(host.querySelector('[data-testid="device"]')?.textContent).toBe("E470C Live 2");
+
+    // After >3s, window focus triggers an immediate silent sync.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_100);
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledTimes(4);
+    expect(host.querySelector('[data-testid="device"]')?.textContent).toBe("E470C Live 3");
+
+    // Switching back to local stops polling and focus listeners.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="switch-local"]')!.click());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledTimes(4);
   });
 });

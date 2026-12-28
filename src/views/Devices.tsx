@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { DeviceWorkerSettings } from "../components/DeviceWorkerSettings";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
   Loader2,
-  Monitor,
   RefreshCw,
   CheckCircle2,
   XCircle,
@@ -120,68 +118,6 @@ function errorMessage(err: unknown): string {
     if (typeof msg === "string" && msg) return msg;
   }
   return String(err);
-}
-
-function ChannelSetupForm({ onSaved }: { onSaved: () => Promise<void> }) {
-  const { t } = useTranslation();
-  const [url, setUrl] = useState("");
-  const [branch, setBranch] = useState("");
-  const [saving, setSaving] = useState(false);
-
-  const save = async () => {
-    if (!url.trim()) {
-      toast.error(t("devices.channelUrlRequired"));
-      return;
-    }
-    setSaving(true);
-    try {
-      await api.devicesSetChannelConfig(url.trim(), branch.trim() || undefined);
-      toast.success(t("devices.channelSaved"));
-      await onSaved();
-    } catch (err) {
-      toast.error(errorMessage(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="app-panel p-4" data-testid="devices-not-configured">
-      <h2 className="app-section-title">{t("devices.channelTitle")}</h2>
-      <p className="mb-3 text-[12px] text-muted">{t("devices.channelHint")}</p>
-      <div className="flex flex-col gap-2">
-        <label className="flex flex-col gap-1">
-          <span className="text-[12px] text-secondary">{t("devices.channelUrlLabel")}</span>
-          <input
-            className="app-input font-mono"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://github.com/user/skills-manager-device-channel.git"
-            data-testid="channel-url-input"
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-[12px] text-secondary">{t("devices.channelBranchLabel")}</span>
-          <input
-            className="app-input font-mono"
-            value={branch}
-            onChange={(e) => setBranch(e.target.value)}
-            placeholder="skills-manager-devices"
-          />
-        </label>
-        <button
-          type="button"
-          className="app-button-primary mt-1 inline-flex h-8 items-center justify-center gap-2 self-start"
-          onClick={() => void save()}
-          disabled={saving}
-          data-testid="channel-save"
-        >
-          {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-          {saving ? t("devices.saving") : t("devices.saveChannel")}
-        </button>
-      </div>
-    </div>
-  );
 }
 
 /** Local signing identity + pairing import/export. Exporting hands out
@@ -456,8 +392,7 @@ function InstructionForm({ device, onCreated }: { device: DeviceWithStatus; onCr
   };
 
   return (
-    <div className="mt-3 rounded-lg border border-border-subtle p-3" data-testid={`instruct-form-${device.id}`}>
-      <div className="app-section-title text-[13px]">{t("devices.instructTitle")}</div>
+    <div className="pt-2" data-testid={`instruct-form-${device.id}`}>
       <p id={instructionHintId} className="mb-2 text-[12px] text-muted">{t("devices.instructHint")}</p>
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex flex-col gap-1">
@@ -937,7 +872,7 @@ export function Devices() {
           type="button"
           className="app-button-secondary inline-flex items-center gap-2"
           onClick={() => void refresh()}
-          disabled={refreshing || (!page?.channel.configured && !hasAnyDirectDevice)}
+          disabled={refreshing || !hasAnyDirectDevice}
           data-testid="devices-refresh"
         >
           {refreshing ? (
@@ -948,10 +883,6 @@ export function Devices() {
           {t("devices.refresh")}
         </button>
       </div>
-
-      <RepositorySources devices={page?.devices ?? []} />
-      <LocalInventoryPreview />
-      <IdentityPairingCard />
 
       {error && (
         <div
@@ -970,202 +901,176 @@ export function Devices() {
         </div>
       ) : !page ? null : (
         <div className="flex flex-col gap-4">
-          {!page.channel.configured && (
-            <ChannelSetupForm onSaved={load} />
-          )}
+          <AddDeviceForm onAdded={load} />
 
-          {(page.channel.configured || page.devices.length > 0) && (
-            <>
-              {page.channel.configured && (
-                <>
-                  <DeviceWorkerSettings />
-                  <div className="app-panel-muted flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 text-[12px] text-muted">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Monitor className="h-3.5 w-3.5" />
-                      {page.channel.url_redacted}
-                    </span>
-                    <span>{page.channel.branch}</span>
-                    <span>
-                      {t("devices.thisDevice")}: {page.channel.local_device_name} ({page.channel.local_device_id})
-                    </span>
-                  </div>
+          {page.devices.length === 0 ? (
+            <div className="app-panel p-6 text-[13px] text-muted" data-testid="devices-empty">
+              {t("devices.currentNoDevices")}
+            </div>
+          ) : (
+            page.devices.map((device) => {
+              const transport = getRemoteTransportKind(device);
+              const isDirect = isDirectConnectionEnabled(device);
+              return (
+                <div key={device.id} className="app-panel p-4" data-testid={`device-${device.id}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="text-[14px] font-medium">{device.name}</span>
+                      {device.platform && (
+                        <span className="app-badge text-[11px]">{device.platform}</span>
+                      )}
+                      <span
+                        data-testid={`device-transport-${device.id}`}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] ${
+                          isDirect
+                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                            : "border-border-subtle bg-surface text-muted"
+                        }`}
+                      >
+                        {isDirect && <ShieldCheck className="h-3 w-3" />}
+                        {t(`devices.transport.${transport}`)}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] ${
+                          device.online
+                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                            : "border-border-subtle bg-surface text-muted"
+                        }`}
+                        data-testid={`device-online-${device.online}`}
+                      >
+                        {device.online ? t("devices.online") : t("devices.offline")}
+                      </span>
+                      <span className="text-[12px] text-muted">
+                        {device.last_seen_at
+                          ? t("devices.lastSeen", {
+                              time: formatTimestamp(device.last_seen_at, locale),
+                            })
+                          : t("devices.neverReported")}
+                      </span>
+                    </div>
 
-                  <div
-                    className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-700 dark:text-amber-300"
-                    data-testid="device-snapshot-notice"
-                    role={page.snapshot_warnings?.length ? "alert" : "status"}
-                  >
-                    <p>{t("devices.cachedProjectionNotice")}</p>
-                    {page.snapshot_warnings == null ? (
-                      <p className="mt-1">{t("devices.channelNotChecked")}</p>
-                    ) : page.snapshot_warnings.length > 0 ? (
-                      <>
-                        <p className="mt-1 font-medium">{t("devices.channelIncomplete")}</p>
-                        <ul className="mt-1 list-inside list-disc">
-                          {page.snapshot_warnings.map((warning, index) => <li key={index}>{warning}</li>)}
-                        </ul>
-                      </>
-                    ) : (
-                      <p className="mt-1">{t("devices.channelNoWarnings")}</p>
-                    )}
-                  </div>
-                </>
-              )}
-
-              <AddDeviceForm onAdded={load} />
-
-              {page.devices.length === 0 ? (
-                <div className="app-panel p-6 text-[13px] text-muted" data-testid="devices-empty">
-                  {t("devices.currentNoDevices")}
-                </div>
-              ) : (
-                page.devices.map((device) => {
-                  const transport = getRemoteTransportKind(device);
-                  const isDirect = isDirectConnectionEnabled(device);
-                  return (
-                  <div key={device.id} className="app-panel p-4" data-testid={`device-${device.id}`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <span className="text-[14px] font-medium">{device.name}</span>
-                        {device.platform && (
-                          <span className="app-badge text-[11px]">{device.platform}</span>
-                        )}
-                        <span
-                          data-testid={`device-transport-${device.id}`}
-                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] ${
-                            isDirect
-                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                              : "border-border-subtle bg-surface text-muted"
-                          }`}
-                        >
-                          {isDirect && <ShieldCheck className="h-3 w-3" />}
-                          {t(`devices.transport.${transport}`)}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] ${
-                            device.online
-                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                              : "border-border-subtle bg-surface text-muted"
-                          }`}
-                          data-testid={`device-online-${device.online}`}
-                        >
-                          {device.online ? t("devices.online") : t("devices.offline")}
-                        </span>
-                        <span className="text-[12px] text-muted">
-                          {device.last_seen_at
-                            ? t("devices.lastSeen", {
-                                time: formatTimestamp(device.last_seen_at, locale),
-                              })
-                            : t("devices.neverReported")}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        {isDirect && (
-                          <button
-                            type="button"
-                            className="app-button-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px]"
-                            onClick={() => void refreshSingleDirect(device.id)}
-                            disabled={refreshingDeviceId === device.id}
-                            data-testid={`device-direct-refresh-${device.id}`}
-                          >
-                            {refreshingDeviceId === device.id ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <RefreshCw className="h-3 w-3" />
-                            )}
-                            {t("devices.directConfig.syncNow")}
-                          </button>
-                        )}
+                    <div className="flex items-center gap-2">
+                      {isDirect && (
                         <button
                           type="button"
                           className="app-button-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px]"
-                          onClick={() => setDirectModalDevice(device)}
-                          data-testid={`device-direct-config-${device.id}`}
+                          onClick={() => void refreshSingleDirect(device.id)}
+                          disabled={refreshingDeviceId === device.id}
+                          data-testid={`device-direct-refresh-${device.id}`}
                         >
-                          <Settings2 className="h-3 w-3" />
-                          {t("devices.directConfig.configure")}
+                          {refreshingDeviceId === device.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3 w-3" />
+                          )}
+                          {t("devices.directConfig.syncNow")}
                         </button>
-                      </div>
-                    </div>
-
-                    {device.skill_records.length === 0 ? (
-                      <p className="mt-3 text-[12px] text-muted">{t("devices.currentNoSkillRecords")}</p>
-                    ) : (
-                      <div className="mt-3 flex flex-col gap-2">
-                        {Object.entries(
-                          device.skill_records.reduce<Record<string, api.DeviceSkillRecord[]>>(
-                            (acc, record) => {
-                              (acc[record.agent_key] ??= []).push(record);
-                              return acc;
-                            },
-                            {},
-                          ),
-                        ).map(([agentKey, records]) => (
-                          <div key={agentKey} className="rounded-lg border border-border-subtle px-3 py-2">
-                            <div className="text-[12px] font-medium">{agentKey}</div>
-                            <ul className="mt-1 flex flex-col gap-0.5" aria-label={agentKey}>
-                              {records.map((record) => (
-                                <li
-                                  key={`${agentKey}:${record.skill_name}`}
-                                  className="flex flex-wrap items-center gap-x-2 text-[13px]"
-                                >
-                                  <span>{record.skill_name}</span>
-                                  {record.deployed_at && (
-                                    <span className="text-[12px] text-muted">
-                                      {formatTimestamp(record.deployed_at, locale)}
-                                    </span>
-                                  )}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    <InstructionForm device={device} onCreated={load} />
-                  </div>
-                  );
-                })
-              )}
-
-              <div className="app-panel p-4">
-                <h2 className="app-section-title">{t("devices.instructionsTitle")}</h2>
-                <p className="mb-3 text-[12px] text-muted">{t("devices.dataNotice")}</p>
-                {page.instructions.length === 0 ? (
-                  <p className="text-[13px] text-muted" data-testid="instructions-empty">
-                    {t("devices.currentNoInstructions")}
-                  </p>
-                ) : (
-                  <ul className="flex flex-col gap-2" data-testid="instructions-list">
-                    {page.instructions.map((inst) => (
-                      <li
-                        key={inst.id}
-                        className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border-subtle px-3 py-2"
-                        data-testid={`instruction-${inst.id}`}
+                      )}
+                      <button
+                        type="button"
+                        className="app-button-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px]"
+                        onClick={() => setDirectModalDevice(device)}
+                        data-testid={`device-direct-config-${device.id}`}
                       >
-                        <StateBadge state={inst.state} action={inst.action} />
-                        <span className="text-[13px] font-medium">
-                          {inst.skill_name ?? inst.id}
-                        </span>
-                        <span className="app-badge text-[11px]">
-                          {t(inst.action === "apply-repository-edit" ? "remoteWorkspace.update" : `devices.action.${inst.action}`)}
-                        </span>
-                        <span className="text-[12px] text-muted">{deviceName(inst.device_id)}</span>
-                        <span className="text-[12px] text-muted">{inst.agent_key}</span>
-                        {inst.receipt_detail && (
-                          <span className="text-[12px] text-muted">{inst.receipt_detail}</span>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </>
+                        <Settings2 className="h-3 w-3" />
+                        {t("devices.directConfig.configure")}
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isDirect && (
+                    <p
+                      className="mt-2.5 text-[12px] text-muted"
+                      data-testid={`device-direct-prompt-${device.id}`}
+                    >
+                      {t("devices.directNotConfiguredInline")}
+                    </p>
+                  )}
+
+                  {device.skill_records.length === 0 ? (
+                    <p className="mt-3 text-[12px] text-muted">{t("devices.currentNoSkillRecords")}</p>
+                  ) : (
+                    <div className="mt-3 flex flex-col gap-2">
+                      {Object.entries(
+                        device.skill_records.reduce<Record<string, api.DeviceSkillRecord[]>>(
+                          (acc, record) => {
+                            (acc[record.agent_key] ??= []).push(record);
+                            return acc;
+                          },
+                          {},
+                        ),
+                      ).map(([agentKey, records]) => (
+                        <div key={agentKey} className="rounded-lg border border-border-subtle px-3 py-2">
+                          <div className="text-[12px] font-medium">{agentKey}</div>
+                          <ul className="mt-1 flex flex-col gap-0.5" aria-label={agentKey}>
+                            {records.map((record) => (
+                              <li
+                                key={`${agentKey}:${record.skill_name}`}
+                                className="flex flex-wrap items-center gap-x-2 text-[13px]"
+                              >
+                                <span>{record.skill_name}</span>
+                                {record.deployed_at && (
+                                  <span className="text-[12px] text-muted">
+                                    {formatTimestamp(record.deployed_at, locale)}
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <details className="mt-3 rounded-lg border border-border-subtle px-3 py-2" data-testid={`instruct-details-${device.id}`}>
+                    <summary className="cursor-pointer select-none text-[13px] font-medium text-secondary">
+                      {t("devices.instructTitle")}
+                    </summary>
+                    <InstructionForm device={device} onCreated={load} />
+                  </details>
+                </div>
+              );
+            })
           )}
+
+          <div className="app-panel p-4">
+            <h2 className="app-section-title">{t("devices.instructionsTitle")}</h2>
+            <p className="mb-3 text-[12px] text-muted">{t("devices.dataNotice")}</p>
+            {page.instructions.length === 0 ? (
+              <p className="text-[13px] text-muted" data-testid="instructions-empty">
+                {t("devices.currentNoInstructions")}
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-2" data-testid="instructions-list">
+                {page.instructions.map((inst) => (
+                  <li
+                    key={inst.id}
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border-subtle px-3 py-2"
+                    data-testid={`instruction-${inst.id}`}
+                  >
+                    <StateBadge state={inst.state} action={inst.action} />
+                    <span className="text-[13px] font-medium">
+                      {inst.skill_name ?? inst.id}
+                    </span>
+                    <span className="app-badge text-[11px]">
+                      {t(inst.action === "apply-repository-edit" ? "remoteWorkspace.update" : `devices.action.${inst.action}`)}
+                    </span>
+                    <span className="text-[12px] text-muted">{deviceName(inst.device_id)}</span>
+                    <span className="text-[12px] text-muted">{inst.agent_key}</span>
+                    {inst.receipt_detail && (
+                      <span className="text-[12px] text-muted">{inst.receipt_detail}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </div>
       )}
+
+      <IdentityPairingCard />
+      <RepositorySources devices={page?.devices ?? []} />
+      <LocalInventoryPreview />
 
       {directModalDevice && (
         <DirectConnectionModal

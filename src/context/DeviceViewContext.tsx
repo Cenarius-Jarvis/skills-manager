@@ -1,6 +1,7 @@
 /* eslint-disable react-refresh/only-export-components */
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { isDirectConnectionEnabled } from "../lib/remoteAgents";
 import * as api from "../lib/tauri";
 import type { DevicesPage } from "../lib/tauri";
 
@@ -45,6 +46,14 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const lastAutoRefreshedViewRef = useRef<string | null>(null);
+  const devicesLoadingRef = useRef(false);
+  const silentInFlightRef = useRef(false);
+  const lastSilentSyncAtRef = useRef(0);
+
+  const updateDevicesLoading = useCallback((next: boolean) => {
+    devicesLoadingRef.current = next;
+    setDevicesLoading(next);
+  }, []);
 
   const applyPage = useCallback((page: DevicesPage) => {
     setDevicesPageState(page);
@@ -61,7 +70,7 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
   // Load the local projection at startup without requiring network access.
   useEffect(() => {
     let active = true;
-    setDevicesLoading(true);
+    updateDevicesLoading(true);
     void api.devicesGetPage()
       .then((page) => {
         if (active) { applyPage(page); setDevicesError(null); }
@@ -69,16 +78,16 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
       .catch((err: unknown) => {
         if (active) setDevicesError(formatDeviceError(err));
       })
-      .finally(() => { if (active) setDevicesLoading(false); });
+      .finally(() => { if (active) updateDevicesLoading(false); });
     return () => { active = false; };
-  }, [applyPage]);
+  }, [applyPage, updateDevicesLoading]);
 
   const refreshDevice = useCallback(async (deviceId: string): Promise<DevicesPage | null> => {
-    setDevicesLoading(true);
+    updateDevicesLoading(true);
     setDevicesError(null);
     try {
       const dev = devicesPage?.devices.find((d) => d.id === deviceId);
-      const isDirect = Boolean(dev?.direct_connection && dev.direct_connection.mode !== "disabled");
+      const isDirect = Boolean(dev && isDirectConnectionEnabled(dev));
       const page = isDirect
         ? await api.devicesRefreshDeviceDirect(deviceId)
         : await api.devicesRefreshChannel();
@@ -88,9 +97,29 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
       setDevicesError(formatDeviceError(err));
       return null;
     } finally {
-      setDevicesLoading(false);
+      updateDevicesLoading(false);
     }
-  }, [applyPage, devicesPage]);
+  }, [applyPage, devicesPage, updateDevicesLoading]);
+
+  const silentRefreshDevice = useCallback(async (deviceId: string) => {
+    if (silentInFlightRef.current || devicesLoadingRef.current) return;
+    silentInFlightRef.current = true;
+    lastSilentSyncAtRef.current = Date.now();
+    try {
+      const page = await api.devicesRefreshDeviceDirect(deviceId);
+      applyPage(page);
+    } catch {
+      // Transient background sync errors must not flicker UI or clobber explicit error state.
+    } finally {
+      silentInFlightRef.current = false;
+    }
+  }, [applyPage]);
+
+  const activeDevice = view !== "local"
+    ? devicesPage?.devices.find((d) => d.id === view) ?? null
+    : null;
+  const activeDirectDeviceId =
+    activeDevice && isDirectConnectionEnabled(activeDevice) ? activeDevice.id : null;
 
   // Automatically fetch live state when switching to a direct-connected device.
   useEffect(() => {
@@ -98,16 +127,60 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
       lastAutoRefreshedViewRef.current = null;
       return;
     }
-    const dev = devicesPage?.devices.find((d) => d.id === view);
-    const isDirect = Boolean(dev?.direct_connection && dev.direct_connection.mode !== "disabled");
-    if (!isDirect || lastAutoRefreshedViewRef.current === view) return;
-    lastAutoRefreshedViewRef.current = view;
-    void refreshDevice(view);
-  }, [view, devicesPage, refreshDevice]);
+    if (!activeDirectDeviceId || lastAutoRefreshedViewRef.current === activeDirectDeviceId) return;
+    lastAutoRefreshedViewRef.current = activeDirectDeviceId;
+    lastSilentSyncAtRef.current = Date.now();
+    void refreshDevice(activeDirectDeviceId);
+  }, [view, activeDirectDeviceId, refreshDevice]);
 
-  // A user refresh must fetch the channel (and direct devices), not just reread cached DB rows.
+  // Lightweight silent background sync while viewing a direct-connected device.
+  useEffect(() => {
+    if (!activeDirectDeviceId) return;
+
+    const intervalId = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      void silentRefreshDevice(activeDirectDeviceId);
+    }, 15_000);
+
+    const triggerImmediateIfReady = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (Date.now() - lastSilentSyncAtRef.current < 3_000) {
+        return;
+      }
+      void silentRefreshDevice(activeDirectDeviceId);
+    };
+
+    const handleFocus = () => {
+      triggerImmediateIfReady();
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        triggerImmediateIfReady();
+      }
+    };
+
+    window.addEventListener("focus", handleFocus);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", handleFocus);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+  }, [activeDirectDeviceId, silentRefreshDevice]);
+
+  // A user refresh refreshes all direct devices (or legacy fallback in backend).
   const refreshDevices = useCallback(async () => {
-    setDevicesLoading(true);
+    updateDevicesLoading(true);
     setDevicesError(null);
     try {
       applyPage(await api.devicesRefreshChannel());
@@ -115,9 +188,9 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
       // Retain the previous projection and its original reported timestamps.
       setDevicesError(formatDeviceError(err));
     } finally {
-      setDevicesLoading(false);
+      updateDevicesLoading(false);
     }
-  }, [applyPage]);
+  }, [applyPage, updateDevicesLoading]);
 
   const setView = useCallback((v: DeviceView) => {
     setViewState(v);
