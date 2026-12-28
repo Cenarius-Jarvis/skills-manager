@@ -7,7 +7,7 @@ export interface MergedRemoteAgent {
   deployedSkills: string[];
 }
 
-const AGENT_PRIORITY = ["codex", "hermes-shared", "claude_code", "cursor", "openclaw", "hermes"];
+const AGENT_PRIORITY = ["codex", "hermes", "hermes-shared", "claude_code", "cursor", "openclaw"];
 
 function agentSortRank(key: string): number {
   const idx = AGENT_PRIORITY.indexOf(key);

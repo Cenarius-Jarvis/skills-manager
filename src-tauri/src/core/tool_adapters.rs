@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Top-level grouping for sidebar/overview display. Does not affect skill
 /// deployment, sync, or any other backend behavior — purely a UI taxonomy.
@@ -1086,7 +1086,103 @@ fn custom_tool_adapter(ct: CustomToolDef) -> ToolAdapter {
     }
 }
 
-/// Returns all tool adapters: built-in (with path overrides applied) + custom tools.
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Discover dynamic Hermes profile adapters under a `.hermes` home directory:
+/// - `<hermes_home>/shared-skills` -> `hermes-shared`
+/// - `<hermes_home>/profiles/<name>/skills` -> `hermes-<lowercase name>`
+///
+/// Hidden profile directories (`.`-prefixed), symlinks, directories without
+/// `skills/`, and names that fail `devices::validate_agent_key` are skipped.
+pub fn discover_hermes_profile_adapters_in(hermes_home: &Path) -> Vec<ToolAdapter> {
+    let mut adapters = Vec::new();
+
+    let shared_dir = hermes_home.join("shared-skills");
+    if is_real_dir(&shared_dir) {
+        let shared_dir_str = shared_dir.to_string_lossy().into_owned();
+        adapters.push(ToolAdapter {
+            key: "hermes-shared".into(),
+            display_name: "Hermes Shared".into(),
+            relative_skills_dir: shared_dir_str.clone(),
+            relative_detect_dir: shared_dir_str.clone(),
+            additional_detect_dirs: vec![],
+            additional_scan_dirs: vec![],
+            override_skills_dir: Some(shared_dir_str),
+            category: ToolCategory::Lobster,
+            is_custom: false,
+            recursive_scan: false,
+            project_relative_skills_dir: None,
+        });
+    }
+
+    let profiles_dir = hermes_home.join("profiles");
+    if is_real_dir(&profiles_dir) {
+        if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+            let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                let skills_dir = entry.path().join("skills");
+                if !is_real_dir(&skills_dir) {
+                    continue;
+                }
+                candidates.push((name, skills_dir));
+            }
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (name, skills_dir) in candidates {
+                let key = format!("hermes-{}", name.to_ascii_lowercase());
+                if crate::core::devices::validate_agent_key(&key).is_err() {
+                    continue;
+                }
+                if adapters.iter().any(|adapter| adapter.key == key) {
+                    continue;
+                }
+                let skills_str = skills_dir.to_string_lossy().into_owned();
+                adapters.push(ToolAdapter {
+                    key,
+                    display_name: format!("Hermes {name}"),
+                    relative_skills_dir: skills_str.clone(),
+                    relative_detect_dir: skills_str.clone(),
+                    additional_detect_dirs: vec![],
+                    additional_scan_dirs: vec![],
+                    override_skills_dir: Some(skills_str),
+                    category: ToolCategory::Lobster,
+                    is_custom: false,
+                    recursive_scan: false,
+                    project_relative_skills_dir: None,
+                });
+            }
+        }
+    }
+
+    adapters
+}
+
+/// Discover dynamic Hermes profile adapters under `~/.hermes`.
+pub fn discover_hermes_profile_adapters() -> Vec<ToolAdapter> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    discover_hermes_profile_adapters_in(&home.join(".hermes"))
+}
+
+/// Returns all tool adapters: built-in (with path overrides applied) + custom tools
+/// + discovered Hermes profile adapters.
 pub fn all_tool_adapters(store: &crate::core::skill_store::SkillStore) -> Vec<ToolAdapter> {
     let overrides = custom_tool_paths(store);
     let project_overrides = custom_tool_project_paths(store);
@@ -1107,6 +1203,13 @@ pub fn all_tool_adapters(store: &crate::core::skill_store::SkillStore) -> Vec<To
         adapters.push(custom_tool_adapter(custom));
     }
 
+    for discovered in discover_hermes_profile_adapters() {
+        if adapters.iter().any(|adapter| adapter.key == discovered.key) {
+            continue;
+        }
+        adapters.push(discovered);
+    }
+
     adapters
 }
 
@@ -1115,7 +1218,8 @@ pub fn find_adapter(key: &str) -> Option<ToolAdapter> {
     default_tool_adapters().into_iter().find(|a| a.key == key)
 }
 
-/// Find an adapter by key, considering custom tools and path overrides.
+/// Find an adapter by key, considering custom tools, path overrides, and discovered
+/// Hermes profile adapters.
 pub fn find_adapter_with_store(
     store: &crate::core::skill_store::SkillStore,
     key: &str,
@@ -1129,10 +1233,13 @@ pub fn find_adapter_with_store(
         return Some(adapter);
     }
 
-    customs
+    if let Some(custom) = customs.into_iter().find(|ct| ct.key == key) {
+        return Some(custom_tool_adapter(custom));
+    }
+
+    discover_hermes_profile_adapters()
         .into_iter()
-        .find(|ct| ct.key == key)
-        .map(custom_tool_adapter)
+        .find(|adapter| adapter.key == key)
 }
 
 /// Returns adapters that are installed and not in the disabled list.
@@ -1155,7 +1262,7 @@ pub fn enabled_installed_adapters(
 mod tests {
     use super::{
         CustomToolDef, ToolCategory, all_tool_adapters, default_tool_adapters,
-        find_adapter_with_store,
+        discover_hermes_profile_adapters_in, find_adapter_with_store,
     };
     use crate::core::skill_store::SkillStore;
 
@@ -1430,5 +1537,68 @@ mod tests {
         assert!(!adapter.is_custom);
         assert!(!adapter.recursive_scan);
         assert!(adapter.additional_scan_dirs.is_empty());
+    }
+
+    #[test]
+    fn discover_hermes_profile_adapters_finds_shared_and_profiles_and_skips_hidden() {
+        let tmp = tempdir().unwrap();
+        let hermes_home = tmp.path().join(".hermes");
+        let shared = hermes_home.join("shared-skills");
+        let alpha = hermes_home.join("profiles").join("alpha").join("skills");
+        let beta = hermes_home.join("profiles").join("Beta").join("skills");
+        let hidden = hermes_home.join("profiles").join(".deleted").join("skills");
+        let no_skills = hermes_home.join("profiles").join("no-skills");
+        let invalid_name = hermes_home.join("profiles").join("bad name").join("skills");
+
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::create_dir_all(&no_skills).unwrap();
+        std::fs::create_dir_all(&invalid_name).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-profile");
+            std::fs::create_dir_all(outside.join("skills")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside,
+                hermes_home.join("profiles").join("symlinked"),
+            )
+            .unwrap();
+        }
+
+        let discovered = discover_hermes_profile_adapters_in(&hermes_home);
+        let keys: Vec<&str> = discovered.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, vec!["hermes-shared", "hermes-beta", "hermes-alpha"]);
+
+        let shared_adapter = &discovered[0];
+        assert_eq!(shared_adapter.display_name, "Hermes Shared");
+        assert_eq!(
+            shared_adapter.override_skills_dir.as_deref(),
+            Some(shared.to_string_lossy().as_ref())
+        );
+        assert_eq!(shared_adapter.category, ToolCategory::Lobster);
+        assert!(!shared_adapter.is_custom);
+        assert!(!shared_adapter.recursive_scan);
+        assert!(shared_adapter.is_installed());
+
+        let beta_adapter = &discovered[1];
+        assert_eq!(beta_adapter.display_name, "Hermes Beta");
+        assert_eq!(
+            beta_adapter.override_skills_dir.as_deref(),
+            Some(beta.to_string_lossy().as_ref())
+        );
+        assert_eq!(beta_adapter.category, ToolCategory::Lobster);
+        assert!(!beta_adapter.recursive_scan);
+
+        let alpha_adapter = &discovered[2];
+        assert_eq!(alpha_adapter.display_name, "Hermes alpha");
+        assert_eq!(
+            alpha_adapter.override_skills_dir.as_deref(),
+            Some(alpha.to_string_lossy().as_ref())
+        );
+        assert_eq!(alpha_adapter.category, ToolCategory::Lobster);
+        assert!(!alpha_adapter.recursive_scan);
     }
 }

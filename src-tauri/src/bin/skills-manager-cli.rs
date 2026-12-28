@@ -1144,6 +1144,9 @@ enum DevicesCommand {
         /// Path to a file containing the bearer token.
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Dynamically discover and authorize ~/.hermes/skills, ~/.hermes/shared-skills, and ~/.hermes/profiles/*/skills.
+        #[arg(long)]
+        discover_hermes_profiles: bool,
     },
 }
 
@@ -1239,18 +1242,24 @@ fn run_devices(args: DevicesArgs, store: &SkillStore, json: bool) -> anyhow::Res
             allowed_roots,
             token,
             token_file,
+            discover_hermes_profiles,
         } => {
             let resolved_token = device_direct::resolve_daemon_token(
                 store,
                 token.as_deref(),
                 token_file.as_deref(),
             )?;
-            device_direct::serve_daemon(
-                store,
-                &bind,
-                &allowed_roots,
-                resolved_token.as_deref(),
-            )?;
+            let hermes_discovery_home = if discover_hermes_profiles {
+                dirs::home_dir().map(|h| h.join(".hermes"))
+            } else {
+                None
+            };
+            let options = device_direct::DaemonOptions {
+                allowed_roots,
+                token: resolved_token,
+                hermes_discovery_home,
+            };
+            device_direct::serve_daemon_with_options(store, &bind, &options)?;
             Ok(())
         }
         DevicesCommand::RunOnce {
@@ -4871,12 +4880,36 @@ mod tests {
                         allowed_roots,
                         token,
                         token_file,
+                        discover_hermes_profiles,
                     },
             }) => {
                 assert_eq!(bind, "127.0.0.1:17420");
                 assert_eq!(allowed_roots, vec![PathBuf::from("/srv/skills")]);
                 assert_eq!(token.as_deref(), Some("secret-tok"));
                 assert!(token_file.is_none());
+                assert!(!discover_hermes_profiles);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let with_hermes = Cli::try_parse_from([
+            "skills-manager-cli",
+            "devices",
+            "serve",
+            "--discover-hermes-profiles",
+        ])
+        .unwrap();
+        match with_hermes.command {
+            Commands::Devices(DevicesArgs {
+                command:
+                    DevicesCommand::Serve {
+                        bind,
+                        discover_hermes_profiles,
+                        ..
+                    },
+            }) => {
+                assert_eq!(bind, "127.0.0.1:17420");
+                assert!(discover_hermes_profiles);
             }
             other => panic!("unexpected command {other:?}"),
         }

@@ -17,6 +17,7 @@
 use anyhow::{bail, Context, Result};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::central_repo;
@@ -124,6 +125,23 @@ pub fn authorized_agent_root(store: &SkillStore, agent_key: &str) -> Result<Opti
         .get_setting(&format!("{AGENT_AUTH_PREFIX}{agent_key}"))?
         .filter(|path| !path.is_empty())
         .map(PathBuf::from))
+}
+
+/// Resolve the authorized skills root for `agent_key`, checking explicit DB
+/// bindings first and falling back to `extra_agent_roots` (only when absolute).
+pub(crate) fn resolve_authorized_agent_root(
+    store: &SkillStore,
+    agent_key: &str,
+    extra_agent_roots: &HashMap<String, PathBuf>,
+) -> Result<Option<PathBuf>> {
+    devices::validate_agent_key(agent_key)?;
+    if let Some(root) = authorized_agent_root(store, agent_key)? {
+        return Ok(Some(root));
+    }
+    Ok(extra_agent_roots
+        .get(agent_key)
+        .filter(|path| path.is_absolute())
+        .cloned())
 }
 
 /// Remove an authorization binding. Existing deployments are not touched —
@@ -338,13 +356,14 @@ fn library_skill_path(name: &str) -> Result<PathBuf> {
 fn execute_deploy(
     store: &SkillStore,
     payload: &SignedCommandPayload,
+    extra_agent_roots: &HashMap<String, PathBuf>,
 ) -> Result<PathBuf> {
     let agent_key = payload.agent_key.as_str();
     let name = payload
         .skill_name
         .as_deref()
         .context("deploy command must name a skill")?;
-    let root = authorized_agent_root(store, agent_key)?
+    let root = resolve_authorized_agent_root(store, agent_key, extra_agent_roots)?
         .context("agent is not authorized on this device")?;
 
     let library_path = library_skill_path(name)?;
@@ -833,7 +852,11 @@ fn execute_deploy(
 
 /// Link-local: deploy an existing skill from this device's central library
 /// into an authorized agent root without fetching from Git.
-fn execute_link_local(store: &SkillStore, payload: &SignedCommandPayload) -> Result<PathBuf> {
+fn execute_link_local(
+    store: &SkillStore,
+    payload: &SignedCommandPayload,
+    extra_agent_roots: &HashMap<String, PathBuf>,
+) -> Result<PathBuf> {
     let agent_key = payload.agent_key.as_str();
     let name = payload
         .skill_name
@@ -841,7 +864,7 @@ fn execute_link_local(store: &SkillStore, payload: &SignedCommandPayload) -> Res
         .context("link-local command must name a skill")?;
     devices::validate_skill_name(name)?;
 
-    let root = authorized_agent_root(store, agent_key)?
+    let root = resolve_authorized_agent_root(store, agent_key, extra_agent_roots)?
         .context("agent is not authorized on this device")?;
 
     let _lock = RepoLock::acquire_foreground("signed command link-local")?;
@@ -949,13 +972,17 @@ fn execute_link_local(store: &SkillStore, payload: &SignedCommandPayload) -> Res
 
 /// Undeploy: remove only a managed deployment recorded by a prior signed
 /// deploy, inside the authorized root. Foreign directories are never touched.
-fn execute_undeploy(store: &SkillStore, payload: &SignedCommandPayload) -> Result<PathBuf> {
+fn execute_undeploy(
+    store: &SkillStore,
+    payload: &SignedCommandPayload,
+    extra_agent_roots: &HashMap<String, PathBuf>,
+) -> Result<PathBuf> {
     let agent_key = payload.agent_key.as_str();
     let name = payload
         .skill_name
         .as_deref()
         .context("undeploy command must name a skill")?;
-    let root = authorized_agent_root(store, agent_key)?
+    let root = resolve_authorized_agent_root(store, agent_key, extra_agent_roots)?
         .context("agent is not authorized on this device")?;
     let root_canonical = std::fs::canonicalize(&root).context("authorized agent root is unavailable")?;
     let target = root_canonical.join(name);
@@ -1545,18 +1572,23 @@ pub fn run_signed_once(store: &SkillStore, config: &SignedExecutorConfig) -> Res
 fn run_claimed_payload(
     store: &SkillStore,
     payload: &SignedCommandPayload,
+    extra_agent_roots: &HashMap<String, PathBuf>,
 ) -> (&'static str, Option<String>, Option<String>) {
     match signed_channel::validate_signed_command_payload(payload).and_then(|_| {
         match payload.action.as_str() {
-            devices::ACTION_DEPLOY => execute_deploy(store, payload),
+            devices::ACTION_DEPLOY => execute_deploy(store, payload, extra_agent_roots),
             devices::ACTION_APPLY_REPOSITORY_EDIT => {
-                match super::device_repository_edit::apply(store, payload)? {
+                match super::device_repository_edit::apply_with_roots(
+                    store,
+                    payload,
+                    extra_agent_roots,
+                )? {
                     Some(path) => Ok(path),
-                    None => execute_deploy(store, payload),
+                    None => execute_deploy(store, payload, extra_agent_roots),
                 }
             }
-            devices::ACTION_UNDEPLOY => execute_undeploy(store, payload),
-            devices::ACTION_LINK_LOCAL => execute_link_local(store, payload),
+            devices::ACTION_UNDEPLOY => execute_undeploy(store, payload, extra_agent_roots),
+            devices::ACTION_LINK_LOCAL => execute_link_local(store, payload, extra_agent_roots),
             other => bail!("unsupported action {other:?}"),
         }
     }) {
@@ -1591,6 +1623,17 @@ pub fn execute_single_signed_command(
     message: &SignedChannelMessage,
     executor_version: &str,
 ) -> Result<(SignedChannelMessage, SignedReceiptPayload)> {
+    execute_single_signed_command_with_roots(store, message, executor_version, &HashMap::new())
+}
+
+/// Same as [`execute_single_signed_command`], but additionally authorizes agents
+/// listed in `extra_agent_roots` (explicit DB bindings still take precedence).
+pub fn execute_single_signed_command_with_roots(
+    store: &SkillStore,
+    message: &SignedChannelMessage,
+    executor_version: &str,
+    extra_agent_roots: &HashMap<String, PathBuf>,
+) -> Result<(SignedChannelMessage, SignedReceiptPayload)> {
     let lock_path = central_repo::base_dir().join("signed-device-executor.lock");
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1622,14 +1665,15 @@ pub fn execute_single_signed_command(
             )),
             None,
         )
-    } else if authorized_agent_root(store, &payload.agent_key)?.is_none() {
+    } else if resolve_authorized_agent_root(store, &payload.agent_key, extra_agent_roots)?.is_none()
+    {
         (
             RECEIPT_STATUS_REJECTED,
             Some("agent is not authorized on this device".to_string()),
             None,
         )
     } else {
-        run_claimed_payload(store, &payload)
+        run_claimed_payload(store, &payload, extra_agent_roots)
     };
 
     let receipt = receipt_payload_with_version(
@@ -1657,7 +1701,8 @@ fn execute_prepared_and_ack(
     report: &mut SignedRunReport,
 ) {
     // From here on the device owes a receipt whatever happens.
-    let (status, reason, target_path) = run_claimed_payload(store, payload);
+    let empty_roots = HashMap::new();
+    let (status, reason, target_path) = run_claimed_payload(store, payload, &empty_roots);
     match status {
         RECEIPT_STATUS_SUCCESS => report.executed += 1,
         RECEIPT_STATUS_REJECTED => report.rejected += 1,
@@ -1987,13 +2032,14 @@ mod tests {
         pair(&device, &manager);
 
         let payload = deploy_payload(&manager, &skill_url, "codex", "demo-skill");
-        let target = execute_deploy(&device.store, &payload).unwrap();
+        let empty_roots = HashMap::new();
+        let target = execute_deploy(&device.store, &payload, &empty_roots).unwrap();
         assert!(target.join("SKILL.md").exists());
         assert!(device.base.join("skills").join("demo-skill").join("SKILL.md").exists());
 
         // Undeploy removes the managed deployment, not the library copy.
         let remove = undeploy_payload(&manager, "codex", "demo-skill");
-        let removed = execute_undeploy(&device.store, &remove).unwrap();
+        let removed = execute_undeploy(&device.store, &remove, &empty_roots).unwrap();
         assert_eq!(removed, target);
         assert!(!device.agent_root.join("demo-skill").exists());
         assert!(device.base.join("skills").join("demo-skill").join("SKILL.md").exists());
@@ -3659,7 +3705,7 @@ mod tests {
 
         let manager = manager_fixture();
         let payload = link_local_payload(&manager, "codex", "escaped-skill");
-        let err = execute_link_local(&device.store, &payload).unwrap_err();
+        let err = execute_link_local(&device.store, &payload, &HashMap::new()).unwrap_err();
         assert!(
             err.to_string().contains("symlink") || err.to_string().contains("escapes"),
             "unexpected error: {err:#}"

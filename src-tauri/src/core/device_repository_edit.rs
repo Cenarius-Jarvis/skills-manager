@@ -1,13 +1,14 @@
 //! Applying one published document to a tracked skill on the target device.
 use anyhow::{bail, Context, Result};
 use git2::{Oid, Repository};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use super::{
-    central_repo, content_hash, device_signed_executor::authorized_agent_root, device_skill_mirror,
-    devices, repo_lock::RepoLock, signed_channel::SignedCommandPayload, skill_metadata,
-    skill_store::{SkillStore, SkillTargetRecord}, sync_engine::{self, ReplacePolicy},
+    central_repo, content_hash, device_signed_executor::resolve_authorized_agent_root,
+    device_skill_mirror, devices, repo_lock::RepoLock, signed_channel::SignedCommandPayload,
+    skill_metadata, skill_store::{SkillStore, SkillTargetRecord}, sync_engine::{self, ReplacePolicy},
 };
 
 /// A custom SSH alias is accepted only when local SSH configuration resolves
@@ -44,6 +45,14 @@ fn install_document(path: &Path, bytes: &[u8], permissions: fs::Permissions) -> 
 /// Return None for a source unrelated to this device's own library; the
 /// standard managed Git deployment path handles that case.
 pub fn apply(store: &SkillStore, payload: &SignedCommandPayload) -> Result<Option<PathBuf>> {
+    apply_with_roots(store, payload, &HashMap::new())
+}
+
+pub(crate) fn apply_with_roots(
+    store: &SkillStore,
+    payload: &SignedCommandPayload,
+    extra_agent_roots: &HashMap<String, PathBuf>,
+) -> Result<Option<PathBuf>> {
     let root = central_repo::skills_dir();
     let Ok(local) = Repository::open(&root) else { return Ok(None); };
     let Ok(origin) = local.find_remote("origin") else { return Ok(None); };
@@ -74,7 +83,8 @@ pub fn apply(store: &SkillStore, payload: &SignedCommandPayload) -> Result<Optio
     let document = central.join("SKILL.md");
     let metadata = fs::symlink_metadata(&document)?;
     if !metadata.is_file() { bail!("tracked SKILL.md must be a regular file"); }
-    let GitAgentTargets { existing, selected } = agent_targets(store, payload, &skill.id, &central)?;
+    let GitAgentTargets { existing, selected } =
+        agent_targets(store, payload, &skill.id, &central, extra_agent_roots)?;
 
     let (_tmp, checkout) = devices::fetch_skill_source(url, payload.skill_branch.as_deref())?;
     let fetched = Repository::open(checkout)?;
@@ -167,8 +177,14 @@ struct GitAgentTargets {
     selected: Option<PathBuf>,
 }
 
-fn agent_targets(store: &SkillStore, payload: &SignedCommandPayload, skill_id: &str, central: &Path) -> Result<GitAgentTargets> {
-    let agent_root = authorized_agent_root(store, &payload.agent_key)?
+fn agent_targets(
+    store: &SkillStore,
+    payload: &SignedCommandPayload,
+    skill_id: &str,
+    central: &Path,
+    extra_agent_roots: &HashMap<String, PathBuf>,
+) -> Result<GitAgentTargets> {
+    let agent_root = resolve_authorized_agent_root(store, &payload.agent_key, extra_agent_roots)?
         .context("agent is not authorized on this device")?;
     let agent_root = agent_root.canonicalize().context("authorized agent directory is unavailable")?;
     let mut existing = None;

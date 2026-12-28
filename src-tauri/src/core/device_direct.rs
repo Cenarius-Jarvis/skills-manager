@@ -483,7 +483,58 @@ pub fn resolve_daemon_token(
     Ok(None)
 }
 
-fn collect_authorized_agents(store: &SkillStore) -> Result<Vec<(RemoteAgentInfo, PathBuf)>> {
+#[derive(Debug, Clone, Default)]
+pub struct DaemonOptions {
+    pub allowed_roots: Vec<PathBuf>,
+    pub token: Option<String>,
+    pub hermes_discovery_home: Option<PathBuf>,
+}
+
+fn discover_hermes_remote_agents_in(hermes_home: &Path) -> Vec<(RemoteAgentInfo, PathBuf)> {
+    let mut agents = Vec::new();
+
+    let main_skills = hermes_home.join("skills");
+    let main_is_real_dir = std::fs::symlink_metadata(&main_skills)
+        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        .unwrap_or(false);
+    if main_is_real_dir {
+        agents.push((
+            RemoteAgentInfo {
+                key: "hermes".into(),
+                name: Some("Hermes Agent".into()),
+                root_path: Some(main_skills.to_string_lossy().into_owned()),
+            },
+            main_skills,
+        ));
+    }
+
+    for adapter in tool_adapters::discover_hermes_profile_adapters_in(hermes_home) {
+        if agents.iter().any(|(info, _)| info.key == adapter.key) {
+            continue;
+        }
+        let root_path = PathBuf::from(
+            adapter
+                .override_skills_dir
+                .as_deref()
+                .unwrap_or(&adapter.relative_skills_dir),
+        );
+        agents.push((
+            RemoteAgentInfo {
+                key: adapter.key,
+                name: Some(adapter.display_name),
+                root_path: Some(root_path.to_string_lossy().into_owned()),
+            },
+            root_path,
+        ));
+    }
+
+    agents
+}
+
+fn collect_authorized_agents(
+    store: &SkillStore,
+    hermes_discovery_home: Option<&Path>,
+) -> Result<Vec<(RemoteAgentInfo, PathBuf)>> {
     let rows: Vec<(String, String)> = store.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT key, value FROM settings WHERE key LIKE 'device.agent_auth.%' AND length(value) > 0 ORDER BY key",
@@ -520,6 +571,20 @@ fn collect_authorized_agents(store: &SkillStore) -> Result<Vec<(RemoteAgentInfo,
             root_path,
         ));
     }
+
+    if let Some(hermes_home) = hermes_discovery_home {
+        for (info, root_path) in discover_hermes_remote_agents_in(hermes_home) {
+            if !root_path.is_absolute() {
+                continue;
+            }
+            if out.iter().any(|(existing, _)| existing.key == info.key) {
+                continue;
+            }
+            out.push((info, root_path));
+        }
+    }
+
+    out.sort_by(|(a, _), (b, _)| a.key.cmp(&b.key));
     Ok(out)
 }
 
@@ -527,13 +592,21 @@ pub fn collect_direct_state_snapshot(
     store: &SkillStore,
     extra_allowed_roots: &[PathBuf],
 ) -> Result<DirectStateSnapshot> {
+    collect_direct_state_snapshot_with_hermes(store, extra_allowed_roots, None)
+}
+
+pub fn collect_direct_state_snapshot_with_hermes(
+    store: &SkillStore,
+    extra_allowed_roots: &[PathBuf],
+    hermes_discovery_home: Option<&Path>,
+) -> Result<DirectStateSnapshot> {
     let device_id = devices::local_device_id(store)?;
     let device_name = devices::local_device_name(store);
     let platform = std::env::consts::OS.to_string();
     let executor_version = env!("CARGO_PKG_VERSION").to_string();
     let now = chrono::Utc::now().timestamp();
 
-    let authorized = collect_authorized_agents(store)?;
+    let authorized = collect_authorized_agents(store, hermes_discovery_home)?;
     let authorized_agents: Vec<RemoteAgentInfo> =
         authorized.iter().map(|(info, _)| info.clone()).collect();
 
@@ -697,9 +770,11 @@ fn request_authorized(auth_header: Option<&str>, expected_token: Option<&str>) -
 fn handle_daemon_connection(
     mut stream: TcpStream,
     store: &SkillStore,
-    allowed_roots: &[PathBuf],
+    options: &DaemonOptions,
     expected_token: Option<&str>,
 ) {
+    let allowed_roots = &options.allowed_roots;
+    let hermes_discovery_home = options.hermes_discovery_home.as_deref();
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -760,10 +835,16 @@ fn handle_daemon_connection(
             Ok(health) => write_json_response(&mut stream, 200, &health),
             Err(err) => write_error_response(&mut stream, 500, format!("{err:#}")),
         },
-        ("GET", "/v1/state") => match collect_direct_state_snapshot(store, allowed_roots) {
-            Ok(snapshot) => write_json_response(&mut stream, 200, &snapshot),
-            Err(err) => write_error_response(&mut stream, 500, format!("{err:#}")),
-        },
+        ("GET", "/v1/state") => {
+            match collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            ) {
+                Ok(snapshot) => write_json_response(&mut stream, 200, &snapshot),
+                Err(err) => write_error_response(&mut stream, 500, format!("{err:#}")),
+            }
+        }
         ("POST", "/v1/commands") => {
             if headers
                 .get("transfer-encoding")
@@ -810,11 +891,21 @@ fn handle_daemon_connection(
                     return;
                 }
             };
+            let extra_agent_roots: HashMap<String, PathBuf> = hermes_discovery_home
+                .map(|home| {
+                    discover_hermes_remote_agents_in(home)
+                        .into_iter()
+                        .filter(|(_, root)| root.is_absolute())
+                        .map(|(info, root)| (info.key, root))
+                        .collect()
+                })
+                .unwrap_or_default();
             let (receipt, receipt_payload) =
-                match device_signed_executor::execute_single_signed_command(
+                match device_signed_executor::execute_single_signed_command_with_roots(
                     store,
                     &message,
                     env!("CARGO_PKG_VERSION"),
+                    &extra_agent_roots,
                 ) {
                     Ok(res) => res,
                     Err(err) => {
@@ -822,7 +913,11 @@ fn handle_daemon_connection(
                         return;
                     }
                 };
-            let state_snapshot = match collect_direct_state_snapshot(store, allowed_roots) {
+            let state_snapshot = match collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            ) {
                 Ok(snap) => snap,
                 Err(err) => {
                     write_error_response(
@@ -859,15 +954,14 @@ pub fn validate_daemon_bind(bind_addr: &str, token: Option<&str>) -> Result<()> 
 }
 
 /// Start the blocking HTTP daemon until `stop` becomes `true` (or forever if `None`).
-pub fn serve_daemon_with_stop(
+pub fn serve_daemon_with_stop_and_options(
     store: &SkillStore,
     bind_addr: &str,
-    allowed_roots: &[PathBuf],
-    token: Option<&str>,
+    options: &DaemonOptions,
     stop: Option<&AtomicBool>,
     ready_addr_tx: Option<std::sync::mpsc::Sender<SocketAddr>>,
 ) -> Result<()> {
-    validate_daemon_bind(bind_addr, token)?;
+    validate_daemon_bind(bind_addr, options.token.as_deref())?;
     let _ = devices::local_device_id(store)?;
     let _ = device_identity::ensure_identity(store)?;
 
@@ -882,14 +976,18 @@ pub fn serve_daemon_with_stop(
         }
     }
 
-    let expected_token = token.map(str::trim).filter(|t| !t.is_empty());
+    let expected_token = options
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
     loop {
         if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             break;
         }
         match listener.accept() {
             Ok((stream, _peer)) => {
-                handle_daemon_connection(stream, store, allowed_roots, expected_token);
+                handle_daemon_connection(stream, store, options, expected_token);
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -903,22 +1001,61 @@ pub fn serve_daemon_with_stop(
     Ok(())
 }
 
+/// Start the blocking HTTP daemon until `stop` becomes `true` (or forever if `None`).
+pub fn serve_daemon_with_stop(
+    store: &SkillStore,
+    bind_addr: &str,
+    allowed_roots: &[PathBuf],
+    token: Option<&str>,
+    stop: Option<&AtomicBool>,
+    ready_addr_tx: Option<std::sync::mpsc::Sender<SocketAddr>>,
+) -> Result<()> {
+    let options = DaemonOptions {
+        allowed_roots: allowed_roots.to_vec(),
+        token: token.map(str::to_string),
+        hermes_discovery_home: None,
+    };
+    serve_daemon_with_stop_and_options(store, bind_addr, &options, stop, ready_addr_tx)
+}
+
+pub fn serve_daemon_with_options(
+    store: &SkillStore,
+    bind_addr: &str,
+    options: &DaemonOptions,
+) -> Result<()> {
+    validate_daemon_bind(bind_addr, options.token.as_deref())?;
+    eprintln!(
+        "skills-manager direct daemon listening on http://{bind_addr} (auth={}, hermes_discovery={})",
+        if options
+            .token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
+            "bearer"
+        } else {
+            "none/loopback"
+        },
+        if options.hermes_discovery_home.is_some() {
+            "on"
+        } else {
+            "off"
+        }
+    );
+    serve_daemon_with_stop_and_options(store, bind_addr, options, None, None)
+}
+
 pub fn serve_daemon(
     store: &SkillStore,
     bind_addr: &str,
     allowed_roots: &[PathBuf],
     token: Option<&str>,
 ) -> Result<()> {
-    validate_daemon_bind(bind_addr, token)?;
-    eprintln!(
-        "skills-manager direct daemon listening on http://{bind_addr} (auth={})",
-        if token.is_some_and(|t| !t.trim().is_empty()) {
-            "bearer"
-        } else {
-            "none/loopback"
-        }
-    );
-    serve_daemon_with_stop(store, bind_addr, allowed_roots, token, None, None)
+    let options = DaemonOptions {
+        allowed_roots: allowed_roots.to_vec(),
+        token: token.map(str::to_string),
+        hermes_discovery_home: None,
+    };
+    serve_daemon_with_options(store, bind_addr, &options)
 }
 
 // ── Manager-side HTTP client & DB snapshot projection ──
@@ -1683,5 +1820,251 @@ mod tests {
             .get_device_skill_records(Some("dev-remote-e470c"))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn direct_daemon_discovers_new_hermes_profiles_live_and_executes_signed_link_local() {
+        let _guard = central_repo::test_base_dir_lock();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote_base = remote_dir.path().join("sm-base");
+        let remote_skills_dir = remote_base.join("skills");
+        let demo_skill_dir = remote_skills_dir.join("demo-skill");
+        std::fs::create_dir_all(&demo_skill_dir).unwrap();
+        std::fs::write(
+            demo_skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo description\n---\n# Demo\n",
+        )
+        .unwrap();
+        let _override = OverrideGuard::set(&remote_base);
+
+        let hermes_home = remote_dir.path().join("hermes-home");
+        std::fs::create_dir_all(hermes_home.join("skills")).unwrap();
+        std::fs::create_dir_all(hermes_home.join("shared-skills")).unwrap();
+        std::fs::create_dir_all(hermes_home.join("profiles").join(".deleted").join("skills"))
+            .unwrap();
+
+        let remote_store = Arc::new(SkillStore::new(&remote_dir.path().join("remote.db")).unwrap());
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-remote-e470c")
+            .unwrap();
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_NAME, "E470C")
+            .unwrap();
+        let remote_identity = device_identity::ensure_identity(&remote_store).unwrap();
+        remote_store
+            .insert_skill(&SkillRecord {
+                id: "skill-demo".to_string(),
+                name: "demo-skill".to_string(),
+                description: Some("Demo description".to_string()),
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: demo_skill_dir.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 100,
+                updated_at: 100,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        let manager_dir = tempfile::tempdir().unwrap();
+        let manager_store = SkillStore::new(&manager_dir.path().join("manager.db")).unwrap();
+        manager_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-manager-win")
+            .unwrap();
+        let manager_identity = device_identity::ensure_identity(&manager_store).unwrap();
+
+        let manager_manifest = manager_identity
+            .pairing_manifest(&[MessageKind::Command])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &remote_store,
+            &serde_json::to_string(&manager_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let remote_manifest = remote_identity
+            .pairing_manifest(&[MessageKind::Receipt])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &manager_store,
+            &serde_json::to_string(&remote_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop_thread = stop.clone();
+        let store_thread = remote_store.clone();
+        let token = "test-hermes-live-token";
+        let options = DaemonOptions {
+            allowed_roots: Vec::new(),
+            token: Some(token.to_string()),
+            hermes_discovery_home: Some(hermes_home.clone()),
+        };
+        let server_thread = std::thread::spawn(move || {
+            serve_daemon_with_stop_and_options(
+                &store_thread,
+                "127.0.0.1:0",
+                &options,
+                Some(&stop_thread),
+                Some(tx),
+            )
+            .unwrap();
+        });
+        struct StopGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                if let Some(h) = self.1.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _stop_guard = StopGuard(stop, Some(server_thread));
+
+        let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        manager_store
+            .upsert_device(&DeviceRow {
+                id: "dev-remote-e470c".to_string(),
+                name: "E470C".to_string(),
+                platform: Some("linux".to_string()),
+                created_at: 1,
+                last_seen_at: None,
+                last_state_commit: None,
+            })
+            .unwrap();
+        let tunnels = SshTunnelManager::new();
+        save_direct_config(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: addr.port(),
+                base_url: Some(base_url),
+                bearer_token: Some(token.to_string()),
+                clear_token: false,
+                insecure_skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+
+        let snap1 = refresh_device_direct(&manager_store, &tunnels, "dev-remote-e470c").unwrap();
+        assert!(snap1.authorized_agents.iter().any(|a| a.key == "hermes"));
+        assert!(snap1
+            .authorized_agents
+            .iter()
+            .any(|a| a.key == "hermes-shared"));
+        assert!(!snap1
+            .authorized_agents
+            .iter()
+            .any(|a| a.key.contains("deleted")));
+        assert!(snap1
+            .state
+            .agents
+            .iter()
+            .any(|a| a.key == "hermes" && a.skills.is_empty()));
+        assert!(snap1
+            .state
+            .agents
+            .iter()
+            .any(|a| a.key == "hermes-shared" && a.skills.is_empty()));
+
+        // Create a brand new profile on disk while the daemon is still running.
+        let fresh_skills = hermes_home.join("profiles").join("fresh-bot").join("skills");
+        std::fs::create_dir_all(&fresh_skills).unwrap();
+
+        let snap2 = refresh_device_direct(&manager_store, &tunnels, "dev-remote-e470c").unwrap();
+        let fresh_agent = snap2
+            .authorized_agents
+            .iter()
+            .find(|a| a.key == "hermes-fresh-bot")
+            .expect("fresh-bot profile should be discovered live");
+        assert_eq!(fresh_agent.name.as_deref(), Some("Hermes fresh-bot"));
+        assert!(snap2
+            .state
+            .agents
+            .iter()
+            .any(|a| a.key == "hermes-fresh-bot" && a.skills.is_empty()));
+
+        // Signed link-local works against the newly discovered profile with no daemon restart.
+        let link_row = execute_direct_command(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "link-local",
+            None,
+            None,
+            None,
+            Some("demo-skill"),
+            "hermes-fresh-bot",
+            None,
+        )
+        .unwrap();
+        assert_eq!(link_row.state, devices::TASK_STATE_SUCCESS);
+        assert!(fresh_skills.join("demo-skill").join("SKILL.md").exists());
+        let records = manager_store
+            .get_device_skill_records(Some("dev-remote-e470c"))
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].agent_key, "hermes-fresh-bot");
+        assert_eq!(records[0].skill_name, "demo-skill");
+
+        // Signed remove (undeploy) also works against the dynamically discovered profile.
+        let remove_row = execute_direct_command(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "remove",
+            None,
+            None,
+            None,
+            Some("demo-skill"),
+            "hermes-fresh-bot",
+            None,
+        )
+        .unwrap();
+        assert_eq!(remove_row.state, devices::TASK_STATE_SUCCESS);
+        assert!(!fresh_skills.join("demo-skill").exists());
+
+        // Targeting an unauthorized key must be rejected.
+        let err = execute_direct_command(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "link-local",
+            None,
+            None,
+            None,
+            Some("demo-skill"),
+            "hermes-nonexistent",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not authorized on this device"),
+            "unexpected error: {err:#}"
+        );
+        let instructions = manager_store
+            .get_device_instructions(Some("dev-remote-e470c"))
+            .unwrap();
+        let rejected_row = instructions
+            .iter()
+            .find(|row| row.agent_key == "hermes-nonexistent")
+            .expect("rejected instruction should be recorded");
+        assert_eq!(rejected_row.receipt_status.as_deref(), Some("rejected"));
     }
 }
