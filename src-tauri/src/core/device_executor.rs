@@ -17,6 +17,7 @@ use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -482,7 +483,7 @@ fn make_receipt(
 
 /// Treat Windows junctions and reparse points as links even when their file
 /// type is reported as a directory or regular file.
-fn is_inventory_link(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_inventory_link(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -495,6 +496,37 @@ fn is_inventory_link(metadata: &std::fs::Metadata) -> bool {
         metadata.file_type().is_symlink()
     }
 }
+
+pub(crate) fn is_hermes_instance_key(key: &str) -> bool {
+    key == "hermes" || (key.starts_with("hermes-") && key != "hermes-shared")
+}
+
+pub(crate) fn read_hermes_bundled_manifest(skills_dir: &Path) -> Result<HashSet<String>> {
+    let manifest_path = skills_dir.join(".bundled_manifest");
+    let raw = match std::fs::read_to_string(&manifest_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to read bundled manifest {}", manifest_path.display())
+            })
+        }
+    };
+    let mut names = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let name = trimmed.split(':').next().unwrap_or("").trim();
+        if !name.is_empty() {
+            names.insert(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
+const MAX_HERMES_CUSTOM_SCAN_DEPTH: usize = 3;
 
 /// A scan must be complete before it may replace the last published report.
 /// Refusing an uninspectable entry is conservative: treating it as absent
@@ -509,6 +541,33 @@ fn canonical_inventory_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     }).collect()
 }
 
+fn classify_skill_entry(
+    entry_path: &Path,
+    entry_meta: &std::fs::Metadata,
+    name: &str,
+    canonical_roots: &[PathBuf],
+) -> Result<Option<(PathBuf, bool)>> {
+    if is_inventory_link(entry_meta) {
+        // Resolve before the boundary test, so traversal and links nested
+        // inside an allowed root cannot escape its canonical location.
+        let resolved = std::fs::canonicalize(entry_path)
+            .with_context(|| format!("agent entry {name:?} link is unavailable"))?;
+        if !canonical_roots.iter().any(|root| resolved.starts_with(root)) {
+            bail!("agent entry {name:?} link target is outside allowed inventory roots");
+        }
+        let target_meta =
+            std::fs::metadata(&resolved).context("linked directory metadata is unavailable")?;
+        if !target_meta.is_dir() {
+            bail!("agent entry {name:?} link target is not a directory");
+        }
+        Ok(Some((resolved, true)))
+    } else if entry_meta.file_type().is_dir() {
+        Ok(Some((entry_path.to_path_buf(), false)))
+    } else {
+        Ok(None)
+    }
+}
+
 fn scan_agent_skills(agent_root: &Path, canonical_roots: &[PathBuf]) -> Result<Vec<AgentSkillReport>> {
     let mut reports = Vec::new();
     let entries = std::fs::read_dir(agent_root).context("agent directory is unavailable")?;
@@ -518,22 +577,10 @@ fn scan_agent_skills(agent_root: &Path, canonical_roots: &[PathBuf]) -> Result<V
         let entry_path = entry.path();
         let entry_meta = std::fs::symlink_metadata(&entry_path)
             .context("agent entry metadata is unavailable")?;
-        let target = if is_inventory_link(&entry_meta) {
-            // Resolve before the boundary test, so traversal and links nested
-            // inside an allowed root cannot escape its canonical location.
-            let resolved = std::fs::canonicalize(&entry_path)
-                .with_context(|| format!("agent entry {name:?} link is unavailable"))?;
-            if !canonical_roots.iter().any(|root| resolved.starts_with(root)) {
-                bail!("agent entry {name:?} link target is outside allowed inventory roots");
-            }
-            let target_meta = std::fs::metadata(&resolved).context("linked directory metadata is unavailable")?;
-            if !target_meta.is_dir() {
-                bail!("agent entry {name:?} link target is not a directory");
-            }
-            resolved
-        } else {
-            if !entry_meta.file_type().is_dir() { continue; }
-            entry_path
+        let Some((target, _is_link)) =
+            classify_skill_entry(&entry_path, &entry_meta, &name, canonical_roots)?
+        else {
+            continue;
         };
         let skill_md = target.join("SKILL.md");
         let meta = match std::fs::symlink_metadata(&skill_md) {
@@ -555,13 +602,116 @@ fn scan_agent_skills(agent_root: &Path, canonical_roots: &[PathBuf]) -> Result<V
     Ok(reports)
 }
 
+fn scan_hermes_custom_skills_recursive(
+    dir: &Path,
+    depth: usize,
+    canonical_roots: &[PathBuf],
+    bundled_names: &HashSet<String>,
+    by_name: &mut HashMap<String, (usize, AgentSkillReport)>,
+) -> Result<()> {
+    let mut entries = std::fs::read_dir(dir)
+        .context("agent directory is unavailable")?
+        .collect::<std::io::Result<Vec<_>>>()
+        .context("agent entry is unavailable")?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("agent entry name is not UTF-8"))?;
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let entry_path = entry.path();
+        let entry_meta = std::fs::symlink_metadata(&entry_path)
+            .context("agent entry metadata is unavailable")?;
+        let Some((target, is_link)) =
+            classify_skill_entry(&entry_path, &entry_meta, &name, canonical_roots)?
+        else {
+            continue;
+        };
+
+        let skill_md = target.join("SKILL.md");
+        match std::fs::symlink_metadata(&skill_md) {
+            Ok(meta) => {
+                if is_inventory_link(&meta) {
+                    bail!("agent entry {name:?} has a linked SKILL.md; inventory incomplete");
+                }
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                // Stop at any skill leaf — never recurse into its subdirectories,
+                // and skip entries that belong to the bundled track.
+                if bundled_names.contains(&name) {
+                    continue;
+                }
+                let content_hash = Some(hash_file(&skill_md).context("SKILL.md cannot be hashed")?);
+                let deployed_at = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64);
+                let report = AgentSkillReport {
+                    name: name.clone(),
+                    content_hash,
+                    deployed_at,
+                };
+                match by_name.get(&name) {
+                    Some((existing_depth, _)) if *existing_depth <= depth => {}
+                    _ => {
+                        by_name.insert(name, (depth, report));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !is_link && depth < MAX_HERMES_CUSTOM_SCAN_DEPTH {
+                    scan_hermes_custom_skills_recursive(
+                        &target,
+                        depth + 1,
+                        canonical_roots,
+                        bundled_names,
+                        by_name,
+                    )?;
+                }
+            }
+            Err(err) => return Err(err).context("SKILL.md cannot be inspected"),
+        }
+    }
+    Ok(())
+}
+
+fn scan_hermes_custom_skills(
+    agent_root: &Path,
+    canonical_roots: &[PathBuf],
+) -> Result<Vec<AgentSkillReport>> {
+    let bundled_names = read_hermes_bundled_manifest(agent_root)?;
+    let mut by_name = HashMap::new();
+    scan_hermes_custom_skills_recursive(
+        agent_root,
+        0,
+        canonical_roots,
+        &bundled_names,
+        &mut by_name,
+    )?;
+    let mut reports: Vec<AgentSkillReport> =
+        by_name.into_values().map(|(_, report)| report).collect();
+    reports.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(reports)
+}
+
 fn collect_agent_states(mappings: &[AgentMapping], allowed_roots: &[PathBuf]) -> Result<Vec<AgentStateReport>> {
     // Every explicitly configured root must be available. Otherwise a broken
     // mapping could be mistaken for a definitive empty inventory.
     let canonical_roots = canonical_inventory_roots(allowed_roots)?;
     mappings.iter().map(|mapping| {
-        let skills = scan_agent_skills(&mapping.dir, &canonical_roots)
-            .with_context(|| format!("agent {:?} inventory incomplete", mapping.key))?;
+        let skills = if is_hermes_instance_key(&mapping.key) {
+            scan_hermes_custom_skills(&mapping.dir, &canonical_roots)
+        } else {
+            scan_agent_skills(&mapping.dir, &canonical_roots)
+        }
+        .with_context(|| format!("agent {:?} inventory incomplete", mapping.key))?;
         Ok(AgentStateReport { key: mapping.key.clone(), skills })
     }).collect()
 }
@@ -1805,5 +1955,134 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn hermes_custom_scan_skips_bundled_and_nested_node_modules_and_finds_system_ops() {
+        let temp = tempfile::tempdir().unwrap();
+        let hermes_skills = temp.path().join("hermes-skills");
+        std::fs::create_dir_all(&hermes_skills).unwrap();
+
+        // .bundled_manifest lists bundled skills (with and without :hash)
+        std::fs::write(
+            hermes_skills.join(".bundled_manifest"),
+            "hermes-agent:abc123\napple-notes:def456\nplain-bundled\n",
+        )
+        .unwrap();
+
+        // Bundled skills (top-level and nested category) must be excluded from custom scan
+        let bundled_top = hermes_skills.join("apple-notes");
+        std::fs::create_dir_all(&bundled_top).unwrap();
+        std::fs::write(bundled_top.join("SKILL.md"), "---\nname: apple-notes\n---\n").unwrap();
+
+        let bundled_nested = hermes_skills.join("software-development").join("hermes-agent");
+        std::fs::create_dir_all(&bundled_nested).unwrap();
+        std::fs::write(bundled_nested.join("SKILL.md"), "---\nname: hermes-agent\n---\n").unwrap();
+
+        let bundled_plain = hermes_skills.join("plain-bundled");
+        std::fs::create_dir_all(&bundled_plain).unwrap();
+        std::fs::write(bundled_plain.join("SKILL.md"), "---\nname: plain-bundled\n---\n").unwrap();
+
+        // Hidden and node_modules directories at top level must be skipped
+        let hidden_skill = hermes_skills.join(".hidden-skill");
+        std::fs::create_dir_all(&hidden_skill).unwrap();
+        std::fs::write(hidden_skill.join("SKILL.md"), "---\nname: .hidden-skill\n---\n").unwrap();
+
+        let nm_skill = hermes_skills.join("node_modules").join("rogue-skill");
+        std::fs::create_dir_all(&nm_skill).unwrap();
+        std::fs::write(nm_skill.join("SKILL.md"), "---\nname: rogue-skill\n---\n").unwrap();
+
+        // Nested custom skill under category directory system-ops/clash-controller
+        let clash = hermes_skills.join("system-ops").join("clash-controller");
+        std::fs::create_dir_all(&clash).unwrap();
+        std::fs::write(clash.join("SKILL.md"), "---\nname: clash-controller\n---\n").unwrap();
+
+        // Custom skill ref-to-pptx containing nested node_modules/.../playwright-cli/SKILL.md
+        // and plugins/.../SKILL.md — must NOT recurse into skill leaves!
+        let ref_to_pptx = hermes_skills.join("ref-to-pptx");
+        let nested_pw = ref_to_pptx
+            .join("node_modules")
+            .join("playwright-core")
+            .join("lib")
+            .join("tools")
+            .join("skills")
+            .join("playwright-cli");
+        let nested_plugin = ref_to_pptx.join("plugins").join("helper-skill");
+        std::fs::create_dir_all(&nested_pw).unwrap();
+        std::fs::create_dir_all(&nested_plugin).unwrap();
+        std::fs::write(ref_to_pptx.join("SKILL.md"), "---\nname: ref-to-pptx\n---\n").unwrap();
+        std::fs::write(nested_pw.join("SKILL.md"), "---\nname: playwright-cli\n---\n").unwrap();
+        std::fs::write(nested_plugin.join("SKILL.md"), "---\nname: helper-skill\n---\n").unwrap();
+
+        let report = build_state_report(
+            "dev-hermes",
+            &[AgentMapping {
+                key: "hermes".to_string(),
+                dir: hermes_skills.clone(),
+            }],
+            &[],
+            1000,
+        )
+        .unwrap();
+        let names: Vec<&str> = report.agents[0]
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["clash-controller", "ref-to-pptx"]);
+
+        // Profile key (hermes-ppt-maker) uses the same smart Hermes scanning,
+        // while hermes-shared preserves immediate-child top-level scanning.
+        let shared_dir = temp.path().join("hermes-shared");
+        std::fs::create_dir_all(shared_dir.join("system-ops").join("nested-only")).unwrap();
+        std::fs::write(
+            shared_dir
+                .join("system-ops")
+                .join("nested-only")
+                .join("SKILL.md"),
+            "---\nname: nested-only\n---\n",
+        )
+        .unwrap();
+        let shared_top = shared_dir.join("top-shared");
+        std::fs::create_dir_all(&shared_top).unwrap();
+        std::fs::write(shared_top.join("SKILL.md"), "---\nname: top-shared\n---\n").unwrap();
+
+        let mixed_report = build_state_report(
+            "dev-hermes",
+            &[
+                AgentMapping {
+                    key: "hermes-ppt-maker".to_string(),
+                    dir: hermes_skills,
+                },
+                AgentMapping {
+                    key: "hermes-shared".to_string(),
+                    dir: shared_dir,
+                },
+            ],
+            &[],
+            1000,
+        )
+        .unwrap();
+        let profile_names: Vec<&str> = mixed_report
+            .agents
+            .iter()
+            .find(|a| a.key == "hermes-ppt-maker")
+            .unwrap()
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(profile_names, vec!["clash-controller", "ref-to-pptx"]);
+
+        let shared_names: Vec<&str> = mixed_report
+            .agents
+            .iter()
+            .find(|a| a.key == "hermes-shared")
+            .unwrap()
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(shared_names, vec!["top-shared"]);
     }
 }

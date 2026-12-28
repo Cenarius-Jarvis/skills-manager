@@ -1181,9 +1181,11 @@ pub fn discover_hermes_profile_adapters() -> Vec<ToolAdapter> {
     discover_hermes_profile_adapters_in(&home.join(".hermes"))
 }
 
-/// Returns all tool adapters: built-in (with path overrides applied) + custom tools
-/// + discovered Hermes profile adapters.
-pub fn all_tool_adapters(store: &crate::core::skill_store::SkillStore) -> Vec<ToolAdapter> {
+/// Returns built-in adapters (with path overrides applied) plus custom tools,
+/// without running dynamic filesystem discovery for Hermes profiles.
+pub(crate) fn configured_builtin_and_custom_adapters(
+    store: &crate::core::skill_store::SkillStore,
+) -> Vec<ToolAdapter> {
     let overrides = custom_tool_paths(store);
     let project_overrides = custom_tool_project_paths(store);
     let customs = custom_tools(store);
@@ -1202,6 +1204,14 @@ pub fn all_tool_adapters(store: &crate::core::skill_store::SkillStore) -> Vec<To
         }
         adapters.push(custom_tool_adapter(custom));
     }
+
+    adapters
+}
+
+/// Returns all tool adapters: built-in (with path overrides applied) + custom tools
+/// + discovered Hermes profile adapters.
+pub fn all_tool_adapters(store: &crate::core::skill_store::SkillStore) -> Vec<ToolAdapter> {
+    let mut adapters = configured_builtin_and_custom_adapters(store);
 
     for discovered in discover_hermes_profile_adapters() {
         if adapters.iter().any(|adapter| adapter.key == discovered.key) {

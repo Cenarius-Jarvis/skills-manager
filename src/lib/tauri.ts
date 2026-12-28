@@ -1079,6 +1079,38 @@ export interface DirectConnectionTestResult {
   device_id_matches: boolean;
 }
 
+export interface HermesBundledSkillInfo {
+  name: string;
+  category: string;
+  description?: string | null;
+  enabled: boolean;
+  essential: boolean;
+}
+
+export interface RemoteToolOption {
+  key: string;
+  name: string;
+  skills_dir: string;
+  detected: boolean;
+  authorized: boolean;
+  managed_by_hermes_discovery: boolean;
+}
+
+export interface DirectHermesBundledResponse {
+  ok: boolean;
+  agent_key: string;
+  skill_name: string;
+  enabled: boolean;
+  state_snapshot: unknown;
+}
+
+export interface DirectAgentAuthResponse {
+  ok: boolean;
+  agent_key: string;
+  enabled: boolean;
+  state_snapshot: unknown;
+}
+
 export interface DeviceWithStatus {
   id: string;
   name: string;
@@ -1092,6 +1124,8 @@ export interface DeviceWithStatus {
   direct_connection?: DirectConnectionView;
   skill_descriptions?: Record<string, string>;
   presets?: RemotePresetInfo[];
+  hermes_bundled?: Record<string, HermesBundledSkillInfo[]>;
+  available_tools?: RemoteToolOption[];
 }
 
 export interface DeviceChannelStatus {
@@ -1144,6 +1178,30 @@ export const devicesRemotePresetAction = (
   invoke<RemotePresetActionResult>("devices_remote_preset_action", {
     deviceId,
     op,
+  });
+
+export const devicesToggleHermesBundledSkill = (
+  deviceId: string,
+  agentKey: string,
+  skillName: string,
+  enabled: boolean,
+) =>
+  invoke<DirectHermesBundledResponse>("devices_toggle_hermes_bundled_skill", {
+    deviceId,
+    agentKey,
+    skillName,
+    enabled,
+  });
+
+export const devicesSetRemoteAgentEnabled = (
+  deviceId: string,
+  agentKey: string,
+  enabled: boolean,
+) =>
+  invoke<DirectAgentAuthResponse>("devices_set_remote_agent_enabled", {
+    deviceId,
+    agentKey,
+    enabled,
   });
 
 export const devicesSetChannelConfig = (url: string | null, branch?: string) =>

@@ -22,7 +22,7 @@ import { cn } from "../utils";
 import { useApp } from "../context/AppContext";
 import { useOptionalDeviceView } from "../context/DeviceViewContext";
 import {
-  getHermesProfileShortName,
+  getRemoteAgentLabel,
   isDirectConnectionEnabled,
   mergeRemoteAgents,
   partitionRemoteAgents,
@@ -67,7 +67,7 @@ export function Sidebar() {
     () => (activeRemoteDevice ? mergeRemoteAgents(activeRemoteDevice) : []),
     [activeRemoteDevice]
   );
-  const { harnessAgents, hermesProfileAgents } = useMemo(
+  const { harnessAgents, projectAgents } = useMemo(
     () => partitionRemoteAgents(remoteAgents),
     [remoteAgents]
   );
@@ -94,7 +94,6 @@ export function Sidebar() {
   const projectReorderQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [presetsOpen, setPresetsOpen] = useState(true);
   const [projectsOpen, setProjectsOpen] = useState(true);
-  const [hermesAgentsOpen, setHermesAgentsOpen] = useState(true);
   const [globalWorkspaceOpen, setGlobalWorkspaceOpen] = useState(true);
 
   const globalSkillsByAgent = useMemo(() => {
@@ -383,12 +382,13 @@ export function Sidebar() {
                 );
               })()}
               {activeRemoteDevice ? (
-                harnessAgents.length === 0 && hermesProfileAgents.length === 0 ? (
+                harnessAgents.length === 0 && projectAgents.length === 0 ? (
                   <p className="px-5 py-1.5 text-[12px] text-faint">{t("devices.noKnownAgents")}</p>
                 ) : (
                   <div className="space-y-0.5" data-testid="sidebar-remote-agents">
                     {harnessAgents.map((agent) => {
                       const count = agent.deployedSkills.length;
+                      const label = getRemoteAgentLabel(agent);
                       const isActive = location.pathname === `/global-workspace/${agent.key}`;
                       return (
                         <button
@@ -396,6 +396,7 @@ export function Sidebar() {
                           type="button"
                           data-testid={`sidebar-remote-agent-${agent.key}`}
                           onClick={() => navigate(`/global-workspace/${agent.key}`)}
+                          title={agent.displayName}
                           className={cn(
                             "group flex w-full items-center gap-2 rounded-md px-2.5 py-[7px] text-left text-[14px] leading-5 transition-colors outline-none",
                             isActive
@@ -405,13 +406,13 @@ export function Sidebar() {
                         >
                           <AgentIcon
                             agentKey={agent.key}
-                            displayName={agent.displayName}
+                            displayName={label}
                             className={cn(
                               "h-[20px] w-[20px] rounded-[4px] border transition-colors",
                               isActive ? "border-accent/30 bg-accent/10" : "group-hover:border-border"
                             )}
                           />
-                          <span className="flex-1 truncate">{agent.displayName}</span>
+                          <span className="flex-1 truncate">{label}</span>
                           <span className="ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end">
                             <span
                               className={cn(
@@ -511,30 +512,30 @@ export function Sidebar() {
 
           {activeRemoteDevice && (
             <>
-              {hermesProfileAgents.length > 0 && (
+              {projectAgents.length > 0 && (
                 <>
                   <div className="mx-0.5 mt-3.5 mb-2.5 border-t border-border-subtle" />
 
-                  {/* ── Hermes Agents ── */}
+                  {/* ── Remote Project Workspaces (Hermes instances) ── */}
                   <div className="mb-1.5 px-2.5 flex items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => setHermesAgentsOpen((v) => !v)}
+                      onClick={() => setProjectsOpen((v) => !v)}
                       className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none"
                     >
-                      {hermesAgentsOpen
+                      {projectsOpen
                         ? <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
                         : <ChevronRight className="h-3 w-3 shrink-0 text-faint" />}
                       <span className="truncate text-[12px] font-semibold tracking-[0.01em] text-muted whitespace-nowrap">
-                        {t("sidebar.hermesAgents")}
+                        {t("sidebar.projects")}
                       </span>
                     </button>
                   </div>
-                  {hermesAgentsOpen && (
+                  {projectsOpen && (
                     <div className="space-y-0.5" data-testid="sidebar-remote-hermes-agents">
-                      {hermesProfileAgents.map((agent) => {
+                      {projectAgents.map((agent) => {
                         const count = agent.deployedSkills.length;
-                        const shortName = getHermesProfileShortName(agent);
+                        const label = getRemoteAgentLabel(agent);
                         const isActive = location.pathname === `/global-workspace/${agent.key}`;
                         return (
                           <button
@@ -552,13 +553,13 @@ export function Sidebar() {
                           >
                             <AgentIcon
                               agentKey={agent.key}
-                              displayName={agent.displayName}
+                              displayName={label}
                               className={cn(
                                 "h-[20px] w-[20px] rounded-[4px] border transition-colors",
                                 isActive ? "border-accent/30 bg-accent/10" : "group-hover:border-border"
                               )}
                             />
-                            <span className="flex-1 truncate">{shortName}</span>
+                            <span className="flex-1 truncate">{label}</span>
                             <span className="ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end">
                               <span
                                 className={cn(

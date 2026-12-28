@@ -30,7 +30,8 @@ export function AgentIcon({
   const tools = useOptionalApp()?.tools;
   const resolvedOverride =
     iconOverride ?? tools?.find((tool) => tool.key === agentKey)?.icon ?? null;
-  const iconKey = resolvedOverride || agentKey;
+  const iconKey =
+    resolvedOverride || (agentKey.startsWith("hermes-") ? "hermes" : agentKey);
   const src = getAgentIconSrc(iconKey);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const hasFailed = src === failedSrc;

@@ -17,10 +17,9 @@ import {
 import * as api from "../lib/tauri";
 import type { DevicesPage, DeviceWithStatus, RemotePresetInfo } from "../lib/tauri";
 import {
-  getHermesProfileShortName,
+  getRemoteAgentLabel,
   getRemoteTransportKind,
   isDirectConnectionEnabled,
-  isHermesProfileAgent,
   mergeRemoteAgents,
   partitionRemoteAgents,
   type MergedRemoteAgent,
@@ -57,7 +56,7 @@ export function RemotePresetView({
   );
 
   const mergedAgents = useMemo(() => mergeRemoteAgents(device), [device]);
-  const { harnessAgents, hermesProfileAgents } = useMemo(
+  const { harnessAgents, projectAgents } = useMemo(
     () => partitionRemoteAgents(mergedAgents),
     [mergedAgents]
   );
@@ -191,9 +190,7 @@ export function RemotePresetView({
   };
 
   const agentBadgeLabel = (agent: MergedRemoteAgent) =>
-    isHermesProfileAgent(agent)
-      ? getHermesProfileShortName(agent)
-      : agent.displayName;
+    getRemoteAgentLabel(agent);
 
   const canBatchOperate =
     isDirect && preset.skill_names.length > 0 && mergedAgents.length > 0;
@@ -528,13 +525,13 @@ export function RemotePresetView({
               >
                 {t("remotePreset.selectAll")}
               </button>
-              {hermesProfileAgents.length > 0 && (
+              {projectAgents.length > 0 && (
                 <button
                   type="button"
                   data-testid="remote-preset-select-hermes"
                   onClick={() =>
                     setSelectedAgents(
-                      new Set(hermesProfileAgents.map((a) => a.key))
+                      new Set(projectAgents.map((a) => a.key))
                     )
                   }
                   className="rounded-full bg-surface-hover px-2.5 py-1 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-active"
@@ -556,11 +553,12 @@ export function RemotePresetView({
               {harnessAgents.length > 0 && (
                 <div>
                   <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted">
-                    {t("devices.harnessToolsSection")}
+                    {t("sidebar.globalWorkspace")}
                   </div>
                   <div className="space-y-1">
                     {harnessAgents.map((agent) => {
                       const checked = selectedAgents.has(agent.key);
+                      const label = getRemoteAgentLabel(agent);
                       return (
                         <label
                           key={agent.key}
@@ -575,11 +573,11 @@ export function RemotePresetView({
                           />
                           <AgentIcon
                             agentKey={agent.key}
-                            displayName={agent.displayName}
+                            displayName={label}
                             className="h-5 w-5 rounded-md"
                           />
                           <span className="flex-1 truncate font-medium text-secondary">
-                            {agent.displayName}
+                            {label}
                           </span>
                           <span className="text-[11px] text-faint tabular-nums">
                             {agent.deployedSkills.length}
@@ -591,15 +589,15 @@ export function RemotePresetView({
                 </div>
               )}
 
-              {hermesProfileAgents.length > 0 && (
+              {projectAgents.length > 0 && (
                 <div>
                   <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted">
-                    {t("devices.hermesAgentsSection")}
+                    {t("sidebar.projects")}
                   </div>
                   <div className="space-y-1">
-                    {hermesProfileAgents.map((agent) => {
+                    {projectAgents.map((agent) => {
                       const checked = selectedAgents.has(agent.key);
-                      const shortName = getHermesProfileShortName(agent);
+                      const label = getRemoteAgentLabel(agent);
                       return (
                         <label
                           key={agent.key}
@@ -614,11 +612,11 @@ export function RemotePresetView({
                           />
                           <AgentIcon
                             agentKey={agent.key}
-                            displayName={agent.displayName}
+                            displayName={label}
                             className="h-5 w-5 rounded-md"
                           />
                           <span className="flex-1 truncate font-medium text-secondary">
-                            {shortName}
+                            {label}
                           </span>
                           <span className="text-[11px] text-faint tabular-nums">
                             {agent.deployedSkills.length}

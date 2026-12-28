@@ -10,12 +10,16 @@ const mocks = vi.hoisted(() => ({
   devicesCreateSignedInstruction: vi.fn(),
   devicesGetPage: vi.fn(),
   devicesRemotePresetAction: vi.fn(),
+  devicesToggleHermesBundledSkill: vi.fn(),
+  devicesSetRemoteAgentEnabled: vi.fn(),
 }));
 
 vi.mock("../lib/tauri", () => ({
   devicesCreateSignedInstruction: mocks.devicesCreateSignedInstruction,
   devicesGetPage: mocks.devicesGetPage,
   devicesRemotePresetAction: mocks.devicesRemotePresetAction,
+  devicesToggleHermesBundledSkill: mocks.devicesToggleHermesBundledSkill,
+  devicesSetRemoteAgentEnabled: mocks.devicesSetRemoteAgentEnabled,
   getSettings: vi.fn().mockResolvedValue(null),
 }));
 vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
@@ -34,6 +38,12 @@ vi.mock("react-router-dom", async (importOriginal) => {
   return { ...actual, useNavigate: () => mockNavigate };
 });
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+  setter.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 const deviceFixture: DeviceWithStatus = {
   id: "dev-e470c",
   name: "E470C",
@@ -43,6 +53,7 @@ const deviceFixture: DeviceWithStatus = {
   online: true,
   authorized_agents: [
     { key: "codex", name: "Codex", root_path: "/home/user/.codex/skills" },
+    { key: "hermes-shared", name: "Hermes Shared", root_path: "/home/user/.hermes/shared-skills" },
     { key: "hermes", name: "Hermes Agent", root_path: "/home/user/.hermes/skills" },
     { key: "hermes-ppt-maker", name: "Hermes ppt-maker", root_path: "/home/user/.hermes/profiles/ppt-maker/skills" },
   ],
@@ -62,6 +73,14 @@ const deviceFixture: DeviceWithStatus = {
       skill_name: "alpha-skill",
       content_hash: "h1",
       deployed_at: 400,
+      reported_commit: "direct",
+    },
+    {
+      device_id: "dev-e470c",
+      agent_key: "hermes",
+      skill_name: "agy-session-cleanup",
+      content_hash: "h3",
+      deployed_at: 450,
       reported_commit: "direct",
     },
   ],
@@ -87,7 +106,65 @@ const deviceFixture: DeviceWithStatus = {
       skill_names: ["alpha-skill", "beta-skill"],
     },
   ],
+  hermes_bundled: {
+    hermes: [
+      {
+        name: "memory-manager",
+        category: "memory",
+        description: "Manage persistent memory",
+        enabled: true,
+        essential: true,
+      },
+      {
+        name: "web-search",
+        category: "research",
+        description: "Search the web",
+        enabled: true,
+        essential: false,
+      },
+      {
+        name: "canvas-draw",
+        category: "creative",
+        description: "Drawing helper",
+        enabled: false,
+        essential: false,
+      },
+    ],
+  },
+  available_tools: [
+    {
+      key: "codex",
+      name: "Codex",
+      skills_dir: "/home/user/.codex/skills",
+      detected: true,
+      authorized: true,
+      managed_by_hermes_discovery: false,
+    },
+    {
+      key: "opencode",
+      name: "OpenCode",
+      skills_dir: "/home/user/.config/opencode/skills",
+      detected: true,
+      authorized: false,
+      managed_by_hermes_discovery: true,
+    },
+  ],
 };
+
+function makePage(device: DeviceWithStatus): DevicesPage {
+  return {
+    channel: {
+      configured: false,
+      url_redacted: null,
+      branch: "skills-manager-devices",
+      local_device_id: "dev-win",
+      local_device_name: "win",
+      online_threshold_secs: 900,
+    },
+    devices: [device],
+    instructions: [],
+  };
+}
 
 describe("RemoteAgentWorkspace", () => {
   let host: HTMLDivElement;
@@ -107,7 +184,17 @@ describe("RemoteAgentWorkspace", () => {
     vi.unstubAllGlobals();
   });
 
-  it("separates harness tools and hermes sub-agents in overview and renders preset bar", async () => {
+  it("unifies overview into Global Workspace and Project Workspaces, and opens harness modal", async () => {
+    mocks.devicesSetRemoteAgentEnabled.mockResolvedValue({
+      ok: true,
+      agent_key: "opencode",
+      enabled: true,
+      state_snapshot: {},
+    });
+    const updatedPage = makePage(deviceFixture);
+    mocks.devicesGetPage.mockResolvedValue(updatedPage);
+    const onPageUpdated = vi.fn();
+
     await act(async () =>
       root.render(
         <MemoryRouter>
@@ -115,7 +202,7 @@ describe("RemoteAgentWorkspace", () => {
             device={deviceFixture}
             loading={false}
             onRefresh={async () => {}}
-            onPageUpdated={() => {}}
+            onPageUpdated={onPageUpdated}
           />
         </MemoryRouter>
       )
@@ -123,19 +210,43 @@ describe("RemoteAgentWorkspace", () => {
 
     expect(host.querySelector('[data-testid="remote-agent-overview"]')).not.toBeNull();
     const harnessSection = host.querySelector('[data-testid="remote-overview-harness-section"]');
-    const hermesSection = host.querySelector('[data-testid="remote-overview-hermes-section"]');
-    expect(harnessSection).not.toBeNull();
-    expect(hermesSection).not.toBeNull();
+    const projectSection = host.querySelector('[data-testid="remote-overview-hermes-section"]');
+    expect(harnessSection?.textContent).toContain("sidebar.globalWorkspace");
+    expect(projectSection?.textContent).toContain("sidebar.projects");
 
     const codexCard = harnessSection?.querySelector('[data-testid="remote-agent-card-codex"]');
-    const hermesCard = harnessSection?.querySelector('[data-testid="remote-agent-card-hermes"]');
-    const pptCard = hermesSection?.querySelector('[data-testid="remote-agent-card-hermes-ppt-maker"]');
+    const hermesSharedCard = harnessSection?.querySelector('[data-testid="remote-agent-card-hermes-shared"]');
+    const hermesCard = projectSection?.querySelector('[data-testid="remote-agent-card-hermes"]');
+    const pptCard = projectSection?.querySelector('[data-testid="remote-agent-card-hermes-ppt-maker"]');
+
     expect(codexCard?.textContent).toContain("Codex");
-    expect(hermesCard?.textContent).toContain("Hermes Agent");
+    expect(hermesSharedCard?.textContent).toContain("Hermes");
+    expect(hermesSharedCard?.textContent).toContain("devices.hermesSharedTag");
+    expect(hermesCard?.textContent).toContain("default");
+    expect(hermesCard?.textContent).toContain("devices.hermesDefaultTag");
     expect(pptCard?.textContent).toContain("ppt-maker");
     expect(pptCard?.textContent).not.toContain("Hermes ppt-maker");
 
     expect(host.querySelector('[data-testid="remote-overview-preset-bar"]')).not.toBeNull();
+
+    // Open Manage Harnesses modal and toggle a tool.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-manage-harnesses-btn"]')?.click();
+    });
+    expect(host.querySelector('[data-testid="remote-harness-modal"]')).not.toBeNull();
+    const opencodeSwitch = host.querySelector<HTMLButtonElement>(
+      '[data-testid="remote-harness-modal"] button[role="switch"][title="OpenCode"]'
+    )!;
+    await act(async () => {
+      opencodeSwitch.click();
+    });
+    expect(mocks.devicesSetRemoteAgentEnabled).toHaveBeenCalledWith("dev-e470c", "opencode", true);
+    expect(onPageUpdated).toHaveBeenCalledWith(updatedPage);
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-harness-modal-close"]')?.click();
+    });
+    expect(host.querySelector('[data-testid="remote-harness-modal"]')).toBeNull();
 
     await act(async () => {
       hermesCard?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -144,18 +255,7 @@ describe("RemoteAgentWorkspace", () => {
   });
 
   it("shows quick preset apply and undeploy pills in single-agent view", async () => {
-    const updatedPage: DevicesPage = {
-      channel: {
-        configured: false,
-        url_redacted: null,
-        branch: "skills-manager-devices",
-        local_device_id: "dev-win",
-        local_device_name: "win",
-        online_threshold_secs: 900,
-      },
-      devices: [deviceFixture],
-      instructions: [],
-    };
+    const updatedPage = makePage(deviceFixture);
     mocks.devicesRemotePresetAction.mockResolvedValue({
       page: updatedPage,
       preset_id: "rp-1",
@@ -209,33 +309,20 @@ describe("RemoteAgentWorkspace", () => {
   });
 
   it("filters skills and toggles link-local / remove with immediate page sync", async () => {
-    const updatedPage: DevicesPage = {
-      channel: {
-        configured: false,
-        url_redacted: null,
-        branch: "skills-manager-devices",
-        local_device_id: "dev-win",
-        local_device_name: "win",
-        online_threshold_secs: 900,
-      },
-      devices: [
+    const updatedPage = makePage({
+      ...deviceFixture,
+      skill_records: [
+        ...deviceFixture.skill_records,
         {
-          ...deviceFixture,
-          skill_records: [
-            ...deviceFixture.skill_records,
-            {
-              device_id: "dev-e470c",
-              agent_key: "codex",
-              skill_name: "beta-skill",
-              content_hash: "h2",
-              deployed_at: 600,
-              reported_commit: "direct",
-            },
-          ],
+          device_id: "dev-e470c",
+          agent_key: "codex",
+          skill_name: "beta-skill",
+          content_hash: "h2",
+          deployed_at: 600,
+          reported_commit: "direct",
         },
       ],
-      instructions: [],
-    };
+    });
     mocks.devicesCreateSignedInstruction.mockResolvedValue({ id: "cmd-1", state: "success" });
     mocks.devicesGetPage.mockResolvedValue(updatedPage);
     const onPageUpdated = vi.fn();
@@ -291,5 +378,114 @@ describe("RemoteAgentWorkspace", () => {
       skillName: "alpha-skill",
       agentKey: "codex",
     });
+  });
+
+  it("shows local-only custom skills and supports Hermes dual-track bundled skill toggling", async () => {
+    const updatedPage = makePage({
+      ...deviceFixture,
+      hermes_bundled: {
+        hermes: [
+          deviceFixture.hermes_bundled!.hermes[0],
+          { ...deviceFixture.hermes_bundled!.hermes[1], enabled: false },
+          deviceFixture.hermes_bundled!.hermes[2],
+        ],
+      },
+    });
+    mocks.devicesToggleHermesBundledSkill.mockResolvedValue({
+      ok: true,
+      agent_key: "hermes",
+      skill_name: "web-search",
+      enabled: false,
+      state_snapshot: {},
+    });
+    mocks.devicesGetPage.mockResolvedValue(updatedPage);
+    const onPageUpdated = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <MemoryRouter>
+          <RemoteAgentWorkspace
+            device={deviceFixture}
+            agentKey="hermes"
+            loading={false}
+            onRefresh={async () => {}}
+            onPageUpdated={onPageUpdated}
+          />
+        </MemoryRouter>
+      )
+    );
+
+    // Local-only skill `agy-session-cleanup` is visible and badged, with disabled toggle.
+    expect(host.querySelector('[data-testid="remote-agent-deployed-count"]')?.textContent).toBe("1");
+    const localOnlyCard = host.querySelector('[data-testid="remote-agent-skill-card-agy-session-cleanup"]');
+    expect(localOnlyCard).not.toBeNull();
+    expect(localOnlyCard?.textContent).toContain("devices.localOnlySkill");
+    const localSwitch = localOnlyCard?.querySelector<HTMLButtonElement>('button[role="switch"]');
+    expect(localSwitch?.disabled).toBe(true);
+
+    // Track switcher is present with counts.
+    const myTrackBtn = host.querySelector<HTMLButtonElement>('[data-testid="remote-track-my"]');
+    const bundledTrackBtn = host.querySelector<HTMLButtonElement>('[data-testid="remote-track-bundled"]');
+    expect(myTrackBtn?.textContent).toContain("1");
+    expect(bundledTrackBtn?.textContent).toContain("2/3");
+
+    // Switch to Bundled tab.
+    await act(async () => {
+      bundledTrackBtn?.click();
+    });
+    expect(host.querySelector('[data-testid="remote-bundled-banner"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-bundled-card-memory-manager"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-bundled-card-web-search"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-bundled-card-canvas-draw"]')).not.toBeNull();
+
+    // Essential skill switch is locked/disabled and clicking it does nothing.
+    const essentialCard = host.querySelector('[data-testid="remote-bundled-card-memory-manager"]')!;
+    expect(essentialCard.textContent).toContain("devices.bundledSkills.essential");
+    const essentialSwitch = essentialCard.querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    expect(essentialSwitch.disabled).toBe(true);
+    await act(async () => {
+      essentialSwitch.click();
+    });
+    expect(mocks.devicesToggleHermesBundledSkill).not.toHaveBeenCalled();
+
+    // Filter by category `research`.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-bundled-category-research"]')?.click();
+    });
+    expect(host.querySelector('[data-testid="remote-bundled-card-web-search"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-bundled-card-canvas-draw"]')).toBeNull();
+
+    // Reset category and filter by status `disabled`.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-bundled-category-all"]')?.click();
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-bundled-status-disabled"]')?.click();
+    });
+    expect(host.querySelector('[data-testid="remote-bundled-card-canvas-draw"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-bundled-card-web-search"]')).toBeNull();
+
+    // Reset status to all and search for `web`.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-bundled-status-all"]')?.click();
+    });
+    const searchInput = host.querySelector<HTMLInputElement>('[data-testid="remote-agent-search"]')!;
+    await act(async () => {
+      setInputValue(searchInput, "web");
+    });
+    expect(host.querySelector('[data-testid="remote-bundled-card-web-search"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-bundled-card-canvas-draw"]')).toBeNull();
+
+    // Toggle web-search OFF -> calls devicesToggleHermesBundledSkill.
+    const webSwitch = host.querySelector<HTMLButtonElement>('button[role="switch"][title="web-search"]')!;
+    await act(async () => {
+      webSwitch.click();
+    });
+    expect(mocks.devicesToggleHermesBundledSkill).toHaveBeenCalledWith(
+      "dev-e470c",
+      "hermes",
+      "web-search",
+      false
+    );
+    expect(mocks.devicesGetPage).toHaveBeenCalledOnce();
+    expect(onPageUpdated).toHaveBeenCalledWith(updatedPage);
   });
 });

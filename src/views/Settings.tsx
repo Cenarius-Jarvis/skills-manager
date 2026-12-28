@@ -57,9 +57,11 @@ import { open as dialogOpen, confirm as dialogConfirm } from "@tauri-apps/plugin
 import { useNavigate } from "react-router-dom";
 import { cn, compactHomePath } from "../utils";
 import { useApp } from "../context/AppContext";
+import { useOptionalDeviceView } from "../context/DeviceViewContext";
 import { useThemeContext } from "../context/ThemeContext";
 import { AgentIcon } from "../components/AgentIcon";
 import { AgentIconPicker } from "../components/AgentIconPicker";
+import { RemoteHarnessManager } from "../components/RemoteHarnessManager";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import { WhatsNewDialog } from "../components/WhatsNewDialog";
 import { loadChangelog, selectWhatsNew, type ChangelogEntry } from "../lib/changelog";
@@ -155,6 +157,17 @@ export function Settings() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { tools, refreshTools, refreshManagedSkills, openHelp, appUpdate, refreshAppUpdate } = useApp();
+  const {
+    view: deviceView,
+    devicesPage,
+    setDevicesPage,
+    refreshDevice,
+    devicesLoading,
+  } = useOptionalDeviceView();
+  const activeRemoteDevice =
+    deviceView !== "local"
+      ? devicesPage?.devices.find((d) => d.id === deviceView) ?? null
+      : null;
   const [togglingTools, setTogglingTools] = useState<Set<string>>(new Set());
   const { theme, setTheme } = useThemeContext();
   const [syncMode, setSyncMode] = useState("symlink");
@@ -1159,12 +1172,59 @@ export function Settings() {
       </div>
 
       <div className="space-y-6">
+        {activeRemoteDevice && (
+          <section data-testid="settings-remote-harness-section">
+            <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="app-section-title">
+                    {t("devices.harnessManager.settingsTitle")}
+                  </h2>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-accent-bg px-2 py-0.5 text-[11px] font-medium text-accent-light">
+                    {activeRemoteDevice.name} · {t("deviceSwitcher.remoteTag")}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[12px] text-muted">
+                  {t("devices.harnessManager.settingsSubtitle", {
+                    device: activeRemoteDevice.name,
+                  })}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshDevice(activeRemoteDevice.id)}
+                disabled={devicesLoading}
+                data-testid="settings-remote-harness-refresh"
+                className="flex items-center gap-1.5 text-[13px] font-medium text-accent transition-colors outline-none hover:text-accent-light disabled:opacity-50"
+              >
+                {devicesLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                {t("devices.refresh")}
+              </button>
+            </div>
+            <RemoteHarnessManager
+              device={activeRemoteDevice}
+              onPageUpdated={setDevicesPage}
+            />
+          </section>
+        )}
+
         {/* Agent status */}
         <section>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="app-section-title">
-                {t("settings.supportedAgents")} ({installedTools.length}/{tools.length})
+              <h2 className="app-section-title flex items-center gap-2">
+                <span>
+                  {t("settings.supportedAgents")} ({installedTools.length}/{tools.length})
+                </span>
+                {activeRemoteDevice && (
+                  <span className="rounded-full bg-surface-hover px-2 py-0.5 text-[11px] font-medium text-muted">
+                    {t("devices.harnessManager.localMachineTag")}
+                  </span>
+                )}
               </h2>
             </div>
             <div className="flex flex-wrap items-center gap-3">

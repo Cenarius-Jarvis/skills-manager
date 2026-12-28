@@ -51,6 +51,9 @@ pub struct DeviceWithStatus {
     pub direct_connection: device_direct::DirectConnectionView,
     pub skill_descriptions: std::collections::HashMap<String, String>,
     pub presets: Vec<device_direct::RemotePresetInfo>,
+    pub hermes_bundled:
+        std::collections::HashMap<String, Vec<device_direct::HermesBundledSkillInfo>>,
+    pub available_tools: Vec<device_direct::RemoteToolOption>,
 }
 
 #[derive(Debug, Serialize)]
@@ -132,6 +135,10 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
         let skill_descriptions =
             device_direct::get_skill_descriptions(store, &row.id).map_err(AppError::db)?;
         let presets = device_direct::get_remote_presets(store, &row.id).map_err(AppError::db)?;
+        let hermes_bundled =
+            device_direct::get_hermes_bundled(store, &row.id).map_err(AppError::db)?;
+        let available_tools =
+            device_direct::get_available_tools(store, &row.id).map_err(AppError::db)?;
         let name = if row.name == row.id {
             sources.iter().find(|source| source.device_id.as_deref() == Some(row.id.as_str()))
                 .map(|source| source.name.clone()).unwrap_or(row.name)
@@ -151,6 +158,8 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             direct_connection,
             skill_descriptions,
             presets,
+            hermes_bundled,
+            available_tools,
         });
     }
     let instructions = crate::core::device_receipts::published_requests(store).map_err(AppError::db)?;
@@ -490,6 +499,54 @@ pub async fn devices_remote_preset_action(
             skipped: resp.skipped,
             errors: resp.errors,
         })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_toggle_hermes_bundled_skill(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    agent_key: String,
+    skill_name: String,
+    enabled: bool,
+) -> Result<device_direct::DirectHermesBundledResponse, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        device_direct::send_direct_hermes_bundled_toggle(
+            &store,
+            &tunnels,
+            &device_id,
+            &agent_key,
+            &skill_name,
+            enabled,
+        )
+        .map_err(AppError::network)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_set_remote_agent_enabled(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    agent_key: String,
+    enabled: bool,
+) -> Result<device_direct::DirectAgentAuthResponse, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        device_direct::send_direct_agent_auth_toggle(
+            &store,
+            &tunnels,
+            &device_id,
+            &agent_key,
+            enabled,
+        )
+        .map_err(AppError::network)
     })
     .await?
 }

@@ -53,6 +53,9 @@ const DIRECT_CONFIG_PREFIX: &str = "device.direct.";
 const KNOWN_AGENTS_PREFIX: &str = "device.known_agents.";
 const SKILL_DESCRIPTIONS_PREFIX: &str = "device.skill_descriptions.";
 const PRESETS_PREFIX: &str = "device.presets.";
+const HERMES_BUNDLED_PREFIX: &str = "device.hermes_bundled.";
+const AVAILABLE_TOOLS_PREFIX: &str = "device.available_tools.";
+const HERMES_DISCOVERY_DISABLED_SETTING: &str = "device.hermes_discovery_disabled";
 const DIRECT_STATE_TRUSTED_PREFIX: &str = "device.direct_state_trusted.";
 const DIRECT_REQUEST_PREFIX: &str = "device.direct-request.v1.";
 
@@ -268,6 +271,66 @@ pub struct DirectPresetResponse {
     pub state_snapshot: DirectStateSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HermesBundledSkillInfo {
+    pub name: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub essential: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedHermesBundledCommandPayload {
+    pub schema: u32,
+    pub target_device: String,
+    pub issued_by: String,
+    pub agent_key: String,
+    pub skill_name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectHermesBundledResponse {
+    pub ok: bool,
+    pub agent_key: String,
+    pub skill_name: String,
+    pub enabled: bool,
+    pub state_snapshot: DirectStateSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteToolOption {
+    pub key: String,
+    pub name: String,
+    pub skills_dir: String,
+    pub detected: bool,
+    pub authorized: bool,
+    #[serde(default)]
+    pub managed_by_hermes_discovery: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAgentAuthCommandPayload {
+    pub schema: u32,
+    pub target_device: String,
+    pub issued_by: String,
+    pub agent_key: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectAgentAuthResponse {
+    pub ok: bool,
+    pub agent_key: String,
+    pub enabled: bool,
+    pub state_snapshot: DirectStateSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectStateSnapshot {
     pub schema: u32,
@@ -284,6 +347,10 @@ pub struct DirectStateSnapshot {
     pub skill_descriptions: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<RemotePresetInfo>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub hermes_bundled: HashMap<String, Vec<HermesBundledSkillInfo>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_tools: Vec<RemoteToolOption>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +380,16 @@ fn skill_descriptions_key(device_id: &str) -> Result<String> {
 fn presets_key(device_id: &str) -> Result<String> {
     devices::validate_device_id(device_id)?;
     Ok(format!("{PRESETS_PREFIX}{device_id}"))
+}
+
+fn hermes_bundled_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{HERMES_BUNDLED_PREFIX}{device_id}"))
+}
+
+fn available_tools_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{AVAILABLE_TOOLS_PREFIX}{device_id}"))
 }
 
 fn direct_trusted_key(device_id: &str) -> Result<String> {
@@ -518,6 +595,34 @@ pub fn get_remote_presets(store: &SkillStore, device_id: &str) -> Result<Vec<Rem
     serde_json::from_str(&raw).context("saved remote presets list is invalid JSON")
 }
 
+pub fn get_hermes_bundled(
+    store: &SkillStore,
+    device_id: &str,
+) -> Result<HashMap<String, Vec<HermesBundledSkillInfo>>> {
+    let key = hermes_bundled_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(HashMap::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    serde_json::from_str(&raw).context("saved hermes bundled skills map is invalid JSON")
+}
+
+pub fn get_available_tools(
+    store: &SkillStore,
+    device_id: &str,
+) -> Result<Vec<RemoteToolOption>> {
+    let key = available_tools_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).context("saved available remote tools list is invalid JSON")
+}
+
 // ── Remote-side state collection & HTTP daemon ──
 
 pub fn is_loopback_bind(bind_addr: &str) -> bool {
@@ -621,6 +726,14 @@ fn discover_hermes_remote_agents_in(hermes_home: &Path) -> Vec<(RemoteAgentInfo,
     agents
 }
 
+fn is_hermes_discovery_disabled(store: &SkillStore) -> Result<bool> {
+    Ok(store
+        .get_setting(HERMES_DISCOVERY_DISABLED_SETTING)?
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1"))
+}
+
 fn collect_authorized_agents(
     store: &SkillStore,
     hermes_discovery_home: Option<&Path>,
@@ -663,18 +776,779 @@ fn collect_authorized_agents(
     }
 
     if let Some(hermes_home) = hermes_discovery_home {
-        for (info, root_path) in discover_hermes_remote_agents_in(hermes_home) {
-            if !root_path.is_absolute() {
-                continue;
+        if !is_hermes_discovery_disabled(store)? {
+            for (info, root_path) in discover_hermes_remote_agents_in(hermes_home) {
+                if !root_path.is_absolute() {
+                    continue;
+                }
+                if out.iter().any(|(existing, _)| existing.key == info.key) {
+                    continue;
+                }
+                out.push((info, root_path));
             }
-            if out.iter().any(|(existing, _)| existing.key == info.key) {
-                continue;
-            }
-            out.push((info, root_path));
         }
     }
 
     out.sort_by(|(a, _), (b, _)| a.key.cmp(&b.key));
+    Ok(out)
+}
+
+fn strip_yaml_comment(s: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut prev_ws = true;
+    for (idx, ch) in s.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            prev_ws = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            prev_ws = false;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '#' && prev_ws {
+            return s[..idx].trim_end();
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    s.trim_end()
+}
+
+fn split_yaml_comment(s: &str) -> (&str, &str) {
+    let code = strip_yaml_comment(s);
+    let comment = &s[code.len()..];
+    (code, comment)
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return inner.replace("\\\"", "\"").replace("\\\\", "\\");
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return inner.replace("''", "'");
+    }
+    trimmed.to_string()
+}
+
+fn format_yaml_scalar(s: &str) -> String {
+    let needs_quotes = s.is_empty()
+        || s.trim() != s
+        || s.starts_with([
+            '-', '?', ':', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@',
+            '`',
+        ])
+        || s.contains(": ")
+        || s.contains(" #")
+        || s.chars().any(char::is_whitespace);
+    if needs_quotes {
+        format!("'{}'", s.replace('\'', "''"))
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_inline_yaml_list(inner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    for ch in inner.chars() {
+        if in_double {
+            if escape {
+                current.push(ch);
+                escape = false;
+            } else if ch == '\\' {
+                current.push(ch);
+                escape = true;
+            } else {
+                if ch == '"' {
+                    in_double = false;
+                }
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            current.push(ch);
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                current.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                current.push(ch);
+            }
+            ',' => {
+                let item = unquote_yaml_scalar(&current);
+                if !item.is_empty() {
+                    out.push(item);
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let item = unquote_yaml_scalar(&current);
+    if !item.is_empty() {
+        out.push(item);
+    }
+    out
+}
+
+pub(crate) fn read_hermes_skills_disabled_from_yaml(content: &str) -> HashSet<String> {
+    let mut disabled = HashSet::new();
+    let mut in_skills = false;
+    let mut skills_child_indent: Option<usize> = None;
+    let mut in_disabled = false;
+    let mut disabled_indent: usize = 0;
+
+    for raw in content.lines() {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let indent = raw.bytes().take_while(|b| *b == b' ').count();
+        let trimmed = strip_yaml_comment(raw.trim_start());
+        if trimmed.is_empty() {
+            continue;
+        }
+        if indent == 0 {
+            in_disabled = false;
+            skills_child_indent = None;
+            if let Some(after) = trimmed.strip_prefix("skills:") {
+                in_skills = after.trim().is_empty();
+            } else {
+                in_skills = false;
+            }
+            continue;
+        }
+        if !in_skills {
+            continue;
+        }
+        let expected_child_indent = *skills_child_indent.get_or_insert(indent);
+        if in_disabled {
+            if indent < disabled_indent {
+                in_disabled = false;
+            } else if trimmed == "-" || trimmed.starts_with("- ") {
+                let val = unquote_yaml_scalar(trimmed.strip_prefix('-').unwrap_or("").trim());
+                if !val.is_empty() {
+                    disabled.insert(val);
+                }
+                continue;
+            } else if indent == disabled_indent {
+                in_disabled = false;
+            } else {
+                continue;
+            }
+        }
+        if indent == expected_child_indent {
+            if let Some(after) = trimmed.strip_prefix("disabled:") {
+                let val = after.trim();
+                if val.is_empty() {
+                    in_disabled = true;
+                    disabled_indent = indent;
+                } else if val == "[]" {
+                    in_disabled = false;
+                } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                {
+                    for item in parse_inline_yaml_list(inner) {
+                        disabled.insert(item);
+                    }
+                    in_disabled = false;
+                }
+            }
+        }
+    }
+
+    disabled
+}
+
+fn validate_hermes_bundled_skill_name(skill_name: &str) -> Result<()> {
+    if skill_name.is_empty()
+        || skill_name.len() > 128
+        || skill_name == "."
+        || skill_name == ".."
+        || skill_name.contains(['/', '\\', '\0'])
+        || skill_name.chars().any(char::is_control)
+    {
+        bail!("invalid bundled skill name {skill_name:?}");
+    }
+    Ok(())
+}
+
+pub(crate) fn set_hermes_bundled_skill_enabled(
+    config_path: &Path,
+    skill_name: &str,
+    enabled: bool,
+) -> Result<()> {
+    validate_hermes_bundled_skill_name(skill_name)?;
+
+    let existing_content = match std::fs::read_to_string(config_path) {
+        Ok(c) => Some(c),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", config_path.display()))
+        }
+    };
+    let line_ending = existing_content
+        .as_deref()
+        .filter(|c| c.contains("\r\n"))
+        .map(|_| "\r\n")
+        .unwrap_or("\n");
+    let mut lines: Vec<String> = existing_content
+        .as_deref()
+        .map(|c| {
+            c.lines()
+                .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut skills_start: Option<usize> = None;
+    let mut skills_end: Option<usize> = None;
+    let mut skills_child_indent: Option<usize> = None;
+    let mut last_skills_content_line: Option<usize> = None;
+    let mut disabled_line: Option<usize> = None;
+
+    for (i, raw) in lines.iter().enumerate() {
+        let indent = raw.bytes().take_while(|b| *b == b' ').count();
+        let no_comment = strip_yaml_comment(raw.trim_start());
+        if no_comment.is_empty() {
+            continue;
+        }
+        if indent == 0 {
+            if skills_start.is_some() && skills_end.is_none() {
+                skills_end = Some(i);
+                break;
+            }
+            if let Some(after) = no_comment.strip_prefix("skills:") {
+                let after = after.trim();
+                if after.is_empty() || after == "{}" || after == "null" || after == "~" {
+                    skills_start = Some(i);
+                    last_skills_content_line = Some(i);
+                }
+            }
+        } else if skills_start.is_some() && skills_end.is_none() {
+            last_skills_content_line = Some(i);
+            let expected_indent = *skills_child_indent.get_or_insert(indent);
+            if indent == expected_indent && disabled_line.is_none() && no_comment.starts_with("disabled:") {
+                disabled_line = Some(i);
+            }
+        }
+    }
+
+    match (skills_start, disabled_line) {
+        (None, _) => {
+            if enabled {
+                lines.push("skills:".to_string());
+                lines.push("  disabled: []".to_string());
+            } else {
+                lines.push("skills:".to_string());
+                lines.push("  disabled:".to_string());
+                lines.push(format!("  - {}", format_yaml_scalar(skill_name)));
+            }
+        }
+        (Some(s_idx), None) => {
+            let (s_code, s_comment) = split_yaml_comment(&lines[s_idx]);
+            let s_after = s_code.trim_start().strip_prefix("skills:").unwrap_or("").trim();
+            if !s_after.is_empty() {
+                lines[s_idx] = format!("skills:{s_comment}");
+            }
+            let child_indent = skills_child_indent.unwrap_or(2);
+            let pad = " ".repeat(child_indent);
+            let insert_at = last_skills_content_line.unwrap_or(s_idx) + 1;
+            if enabled {
+                lines.insert(insert_at, format!("{pad}disabled: []"));
+            } else {
+                lines.splice(
+                    insert_at..insert_at,
+                    [
+                        format!("{pad}disabled:"),
+                        format!("{pad}- {}", format_yaml_scalar(skill_name)),
+                    ],
+                );
+            }
+        }
+        (Some(_), Some(d_idx)) => {
+            let (d_code, d_comment) = split_yaml_comment(&lines[d_idx]);
+            let d_comment = d_comment.to_string();
+            let d_indent = lines[d_idx].bytes().take_while(|b| *b == b' ').count();
+            let d_pad = " ".repeat(d_indent);
+            let val_part = d_code
+                .trim_start()
+                .strip_prefix("disabled:")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            let section_end = skills_end.unwrap_or(lines.len());
+            let mut item_lines: Vec<(usize, usize, String)> = Vec::new();
+            let mut scan_end = d_idx + 1;
+            for j in (d_idx + 1)..section_end {
+                let raw = &lines[j];
+                let ind = raw.bytes().take_while(|b| *b == b' ').count();
+                let t = strip_yaml_comment(raw.trim_start());
+                if t.is_empty() {
+                    continue;
+                }
+                if ind < d_indent {
+                    break;
+                }
+                if t == "-" || t.starts_with("- ") {
+                    let val = unquote_yaml_scalar(t.strip_prefix('-').unwrap_or("").trim());
+                    item_lines.push((j, ind, val));
+                    scan_end = j + 1;
+                } else {
+                    break;
+                }
+            }
+
+            if item_lines.is_empty() && val_part == "[]" {
+                if !enabled {
+                    lines[d_idx] = format!("{d_pad}disabled:{d_comment}");
+                    lines.insert(d_idx + 1, format!("{d_pad}- {}", format_yaml_scalar(skill_name)));
+                }
+            } else if item_lines.is_empty()
+                && val_part.starts_with('[')
+                && val_part.ends_with(']')
+            {
+                let inner = &val_part[1..val_part.len() - 1];
+                let mut next_items: Vec<String> = Vec::new();
+                for item in parse_inline_yaml_list(inner) {
+                    if !next_items.contains(&item) {
+                        next_items.push(item);
+                    }
+                }
+                if enabled {
+                    next_items.retain(|item| item != skill_name);
+                } else if !next_items.iter().any(|item| item == skill_name) {
+                    next_items.push(skill_name.to_string());
+                }
+                if next_items.is_empty() {
+                    lines[d_idx] = format!("{d_pad}disabled: []{d_comment}");
+                } else {
+                    lines[d_idx] = format!("{d_pad}disabled:{d_comment}");
+                    let formatted: Vec<String> = next_items
+                        .into_iter()
+                        .map(|item| format!("{d_pad}- {}", format_yaml_scalar(&item)))
+                        .collect();
+                    lines.splice((d_idx + 1)..(d_idx + 1), formatted);
+                }
+            } else {
+                let item_indent = item_lines
+                    .first()
+                    .map(|(_, ind, _)| *ind)
+                    .unwrap_or(d_indent);
+                let item_pad = " ".repeat(item_indent);
+                if enabled {
+                    let mut seen = HashSet::new();
+                    let mut remove_indices = Vec::new();
+                    let mut remaining = 0usize;
+                    for (idx, _, val) in &item_lines {
+                        if val == skill_name || val.is_empty() || !seen.insert(val.clone()) {
+                            remove_indices.push(*idx);
+                        } else {
+                            remaining += 1;
+                        }
+                    }
+                    for idx in remove_indices.into_iter().rev() {
+                        lines.remove(idx);
+                    }
+                    if remaining == 0 {
+                        lines[d_idx] = format!("{d_pad}disabled: []{d_comment}");
+                    } else if !val_part.is_empty() {
+                        lines[d_idx] = format!("{d_pad}disabled:{d_comment}");
+                    }
+                } else {
+                    if !val_part.is_empty() {
+                        lines[d_idx] = format!("{d_pad}disabled:{d_comment}");
+                    }
+                    if !item_lines.iter().any(|(_, _, v)| v == skill_name) {
+                        lines.insert(
+                            scan_end,
+                            format!("{item_pad}- {}", format_yaml_scalar(skill_name)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut new_content = lines.join(line_ending);
+    if !new_content.is_empty() {
+        new_content.push_str(line_ending);
+    }
+
+    let parent = config_path
+        .parent()
+        .context("config.yaml path has no parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+    #[cfg(unix)]
+    let existing_perms = std::fs::metadata(config_path)
+        .ok()
+        .map(|m| m.permissions());
+
+    let tmp_path = parent.join(format!(".config.yaml.sm.tmp.{}", uuid::Uuid::new_v4().simple()));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(new_content.as_bytes())?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp_path, perms);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, config_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically replace {}",
+                config_path.display()
+            )
+        });
+    }
+
+    Ok(())
+}
+
+fn current_hermes_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macos",
+        "windows" => "windows",
+        other => other,
+    }
+}
+
+fn platform_matches_current_os(platforms: &[String]) -> bool {
+    if platforms.is_empty() {
+        return true;
+    }
+    let current = current_hermes_os();
+    platforms.iter().any(|raw| {
+        let norm = raw.trim().to_ascii_lowercase();
+        norm == current || (current == "macos" && norm == "darwin")
+    })
+}
+
+fn truncate_description(raw: &str) -> Option<String> {
+    let collapsed = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() > 240 {
+        let truncated: String = collapsed.chars().take(237).collect();
+        Some(format!("{truncated}..."))
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn extract_frontmatter_block(content: &str) -> Option<String> {
+    let stripped = content.trim_start_matches('\u{feff}').trim_start();
+    let mut lines = stripped.lines();
+    let first = lines.next()?.trim_end_matches('\r').trim();
+    if first != "---" {
+        return None;
+    }
+    let mut buf = Vec::new();
+    for line in lines {
+        let clean = line.trim_end_matches('\r');
+        let trimmed = clean.trim();
+        if trimmed == "---" || trimmed == "..." {
+            return Some(buf.join("\n"));
+        }
+        buf.push(clean);
+    }
+    None
+}
+
+fn parse_bundled_skill_frontmatter(content: &str) -> (Option<String>, bool) {
+    let Some(yaml_str) = extract_frontmatter_block(content) else {
+        return (None, true);
+    };
+    if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&yaml_str) {
+        let description = yaml
+            .get("description")
+            .and_then(|v| v.as_str())
+            .and_then(truncate_description);
+        let mut platforms = Vec::new();
+        if let Some(val) = yaml.get("platforms") {
+            match val {
+                serde_yaml::Value::Sequence(seq) => {
+                    for item in seq {
+                        if let Some(s) = item.as_str() {
+                            platforms.push(s.to_string());
+                        }
+                    }
+                }
+                serde_yaml::Value::String(s) => {
+                    platforms.push(s.to_string());
+                }
+                _ => {}
+            }
+        }
+        return (description, platform_matches_current_os(&platforms));
+    }
+
+    // Fallback line-based extraction for loosely formatted frontmatter.
+    let mut description = None;
+    let mut platforms = Vec::new();
+    let mut in_platforms = false;
+    for raw in yaml_str.lines() {
+        let indent = raw.bytes().take_while(|b| *b == b' ').count();
+        let trimmed = strip_yaml_comment(raw.trim_start());
+        if trimmed.is_empty() {
+            continue;
+        }
+        if indent == 0 {
+            in_platforms = false;
+            if let Some(after) = trimmed.strip_prefix("description:") {
+                let val = unquote_yaml_scalar(after);
+                if val != ">" && val != "|" && val != ">-" && val != "|-" {
+                    description = truncate_description(&val);
+                }
+            } else if let Some(after) = trimmed.strip_prefix("platforms:") {
+                let val = after.trim();
+                if val.is_empty() {
+                    in_platforms = true;
+                } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                {
+                    platforms.extend(parse_inline_yaml_list(inner));
+                } else {
+                    let single = unquote_yaml_scalar(val);
+                    if !single.is_empty() {
+                        platforms.push(single);
+                    }
+                }
+            }
+        } else if in_platforms {
+            if trimmed == "-" || trimmed.starts_with("- ") {
+                let item = unquote_yaml_scalar(trimmed.strip_prefix('-').unwrap_or("").trim());
+                if !item.is_empty() {
+                    platforms.push(item);
+                }
+            } else {
+                in_platforms = false;
+            }
+        }
+    }
+    (description, platform_matches_current_os(&platforms))
+}
+
+fn format_bundled_category(skills_dir: &Path, skill_dir: &Path) -> String {
+    match skill_dir.parent().and_then(|p| p.strip_prefix(skills_dir).ok()) {
+        Some(rel) if !rel.as_os_str().is_empty() => {
+            let parts: Vec<String> = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                "uncategorized".to_string()
+            } else {
+                parts.join("/")
+            }
+        }
+        _ => "uncategorized".to_string(),
+    }
+}
+
+fn collect_hermes_bundled_recursive(
+    skills_dir: &Path,
+    dir: &Path,
+    depth: usize,
+    bundled_names: &HashSet<String>,
+    disabled_set: &HashSet<String>,
+    found: &mut HashMap<String, (usize, HermesBundledSkillInfo)>,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).context("failed to read Hermes skills directory"),
+    };
+    let mut sorted = entries.collect::<std::io::Result<Vec<_>>>()?;
+    sorted.sort_by_key(|e| e.file_name());
+
+    for entry in sorted {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if device_executor::is_inventory_link(&meta) || !meta.file_type().is_dir() {
+            continue;
+        }
+        let skill_md = path.join("SKILL.md");
+        let is_skill_leaf = std::fs::symlink_metadata(&skill_md)
+            .map(|m| !device_executor::is_inventory_link(&m) && m.file_type().is_file())
+            .unwrap_or(false);
+        if is_skill_leaf {
+            if bundled_names.contains(&name) {
+                let (description, os_supported) = std::fs::read_to_string(&skill_md)
+                    .map(|c| parse_bundled_skill_frontmatter(&c))
+                    .unwrap_or((None, true));
+                if !os_supported {
+                    continue;
+                }
+                let category = format_bundled_category(skills_dir, &path);
+                let essential = name == "hermes-agent";
+                let enabled = essential || !disabled_set.contains(&name);
+                let info = HermesBundledSkillInfo {
+                    name: name.clone(),
+                    category,
+                    description,
+                    enabled,
+                    essential,
+                };
+                match found.get(&name) {
+                    Some((existing_depth, _)) if *existing_depth <= depth => {}
+                    _ => {
+                        found.insert(name, (depth, info));
+                    }
+                }
+            }
+            // Never recurse into a skill leaf.
+            continue;
+        }
+        if depth < 3 {
+            collect_hermes_bundled_recursive(
+                skills_dir,
+                &path,
+                depth + 1,
+                bundled_names,
+                disabled_set,
+                found,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_hermes_bundled_for_agent(
+    skills_dir: &Path,
+) -> Result<Vec<HermesBundledSkillInfo>> {
+    let bundled_names = device_executor::read_hermes_bundled_manifest(skills_dir)?;
+    if bundled_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let disabled_set = skills_dir
+        .parent()
+        .map(|home| home.join("config.yaml"))
+        .and_then(|cfg| std::fs::read_to_string(cfg).ok())
+        .map(|content| read_hermes_skills_disabled_from_yaml(&content))
+        .unwrap_or_default();
+
+    let mut found = HashMap::new();
+    collect_hermes_bundled_recursive(
+        skills_dir,
+        skills_dir,
+        0,
+        &bundled_names,
+        &disabled_set,
+        &mut found,
+    )?;
+    let mut out: Vec<HermesBundledSkillInfo> = found.into_values().map(|(_, info)| info).collect();
+    out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+fn collect_available_tools(
+    store: &SkillStore,
+    hermes_discovery_home: Option<&Path>,
+    authorized: &[(RemoteAgentInfo, PathBuf)],
+) -> Result<Vec<RemoteToolOption>> {
+    let authorized_keys: HashSet<&str> = authorized
+        .iter()
+        .map(|(info, _)| info.key.as_str())
+        .collect();
+    let mut out = Vec::new();
+
+    if let Some(hermes_home) = hermes_discovery_home {
+        let disabled = is_hermes_discovery_disabled(store)?;
+        let shared = hermes_home.join("shared-skills");
+        let skills_dir = if shared.is_dir() {
+            shared
+        } else {
+            hermes_home.join("skills")
+        };
+        let detected = hermes_home.is_dir();
+        out.push(RemoteToolOption {
+            key: "hermes".to_string(),
+            name: "Hermes".to_string(),
+            skills_dir: skills_dir.to_string_lossy().into_owned(),
+            detected,
+            authorized: !disabled,
+            managed_by_hermes_discovery: true,
+        });
+    }
+
+    for adapter in tool_adapters::configured_builtin_and_custom_adapters(store) {
+        if hermes_discovery_home.is_some()
+            && (adapter.key == "hermes" || adapter.key.starts_with("hermes-"))
+        {
+            continue;
+        }
+        let detected = adapter.is_installed();
+        let is_authorized = authorized_keys.contains(adapter.key.as_str());
+        if detected || is_authorized {
+            out.push(RemoteToolOption {
+                key: adapter.key.clone(),
+                name: adapter.display_name.clone(),
+                skills_dir: adapter.skills_dir().to_string_lossy().into_owned(),
+                detected,
+                authorized: is_authorized,
+                managed_by_hermes_discovery: false,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.detected
+            .cmp(&a.detected)
+            .then_with(|| b.authorized.cmp(&a.authorized))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
     Ok(out)
 }
 
@@ -783,6 +1657,18 @@ pub fn collect_direct_state_snapshot_with_hermes(
         }
     }
 
+    let mut hermes_bundled = HashMap::new();
+    for (info, root_path) in &authorized {
+        if device_executor::is_hermes_instance_key(&info.key) {
+            let bundled = collect_hermes_bundled_for_agent(root_path)?;
+            if !bundled.is_empty() {
+                hermes_bundled.insert(info.key.clone(), bundled);
+            }
+        }
+    }
+
+    let available_tools = collect_available_tools(store, hermes_discovery_home, &authorized)?;
+
     Ok(DirectStateSnapshot {
         schema: DIRECT_PROTOCOL_VERSION,
         device_id,
@@ -795,6 +1681,8 @@ pub fn collect_direct_state_snapshot_with_hermes(
         library,
         skill_descriptions,
         presets,
+        hermes_bundled,
+        available_tools,
     })
 }
 
@@ -880,7 +1768,13 @@ fn request_authorized(auth_header: Option<&str>, expected_token: Option<&str>) -
     verify_slices_are_equal(provided.trim().as_bytes(), expected.as_bytes()).is_ok()
 }
 
-fn collect_hermes_extra_roots(hermes_discovery_home: Option<&Path>) -> HashMap<String, PathBuf> {
+fn collect_hermes_extra_roots(
+    store: &SkillStore,
+    hermes_discovery_home: Option<&Path>,
+) -> HashMap<String, PathBuf> {
+    if is_hermes_discovery_disabled(store).unwrap_or(false) {
+        return HashMap::new();
+    }
     hermes_discovery_home
         .map(|home| {
             discover_hermes_remote_agents_in(home)
@@ -1133,7 +2027,7 @@ fn execute_preset_op_on_daemon(
         } => {
             ensure_preset_exists(store, &preset_id)?;
             let agents = dedup_agent_keys(&agent_keys)?;
-            let extra_agent_roots = collect_hermes_extra_roots(hermes_discovery_home);
+            let extra_agent_roots = collect_hermes_extra_roots(store, hermes_discovery_home);
             let skills = store.get_skills_for_scenario(&preset_id)?;
             let mut applied = 0usize;
             let mut skipped = 0usize;
@@ -1177,7 +2071,7 @@ fn execute_preset_op_on_daemon(
         } => {
             ensure_preset_exists(store, &preset_id)?;
             let agents = dedup_agent_keys(&agent_keys)?;
-            let extra_agent_roots = collect_hermes_extra_roots(hermes_discovery_home);
+            let extra_agent_roots = collect_hermes_extra_roots(store, hermes_discovery_home);
             let skills = store.get_skills_for_scenario(&preset_id)?;
             let mut applied = 0usize;
             let mut skipped = 0usize;
@@ -1220,6 +2114,101 @@ fn execute_preset_op_on_daemon(
             })
         }
     }
+}
+
+fn verify_signed_control_request<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    headers: &HashMap<String, String>,
+    store: &SkillStore,
+    label: &str,
+    extract_meta: impl FnOnce(&T) -> (u32, &str, &str),
+) -> Option<T> {
+    let message: SignedChannelMessage = match read_json_body(
+        stream,
+        reader,
+        headers,
+        &format!("invalid signed {label} JSON"),
+    ) {
+        Ok(msg) => msg,
+        Err((status, msg)) => {
+            write_error_response(stream, status, msg);
+            return None;
+        }
+    };
+    let signature = match hex::decode(&message.signature) {
+        Ok(bytes) if bytes.len() == 64 => bytes,
+        _ => {
+            write_error_response(stream, 400, "invalid signature encoding");
+            return None;
+        }
+    };
+    let manager_id = message.envelope.device_id.clone();
+    let now = chrono::Utc::now().timestamp();
+    let claim_res = store.with_conn_mut(|conn| {
+        device_pairing::verify_and_claim_paired(
+            conn,
+            &message.envelope,
+            &signature,
+            message.payload_json.as_bytes(),
+            &manager_id,
+            MessageKind::Command,
+            now,
+        )
+    });
+    match claim_res {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            write_error_response(stream, 400, format!("signed {label} is a replay"));
+            return None;
+        }
+        Err(err) => {
+            write_error_response(stream, 400, format!("{err:#}"));
+            return None;
+        }
+    }
+    let payload: T = match serde_json::from_str(&message.payload_json) {
+        Ok(p) => p,
+        Err(err) => {
+            write_error_response(
+                stream,
+                400,
+                format!("invalid signed {label} payload JSON: {err}"),
+            );
+            return None;
+        }
+    };
+    let (schema, issued_by, target_device) = extract_meta(&payload);
+    if schema != DIRECT_PROTOCOL_VERSION {
+        write_error_response(stream, 400, format!("unsupported {label} schema {schema}"));
+        return None;
+    }
+    if issued_by != manager_id {
+        write_error_response(
+            stream,
+            400,
+            format!("{label} issuer does not match envelope signer"),
+        );
+        return None;
+    }
+    let local_device_id = match devices::local_device_id(store) {
+        Ok(id) => id,
+        Err(err) => {
+            write_error_response(stream, 500, format!("{err:#}"));
+            return None;
+        }
+    };
+    if target_device != local_device_id {
+        write_error_response(
+            stream,
+            400,
+            format!(
+                "{label} target_device {target_device:?} does not match this device {local_device_id:?}"
+            ),
+        );
+        return None;
+    }
+    Some(payload)
 }
 
 fn handle_daemon_connection(
@@ -1313,7 +2302,7 @@ fn handle_daemon_connection(
                     return;
                 }
             };
-            let extra_agent_roots = collect_hermes_extra_roots(hermes_discovery_home);
+            let extra_agent_roots = collect_hermes_extra_roots(store, hermes_discovery_home);
             let (receipt, receipt_payload) =
                 match device_signed_executor::execute_single_signed_command_with_roots(
                     store,
@@ -1350,95 +2339,16 @@ fn handle_daemon_connection(
             write_json_response(&mut stream, 200, &resp);
         }
         ("POST", "/v1/presets") => {
-            let message: SignedChannelMessage = match read_json_body(
+            let Some(payload) = verify_signed_control_request::<SignedPresetCommandPayload>(
                 &mut stream,
                 &mut reader,
                 &headers,
-                "invalid signed preset command JSON",
-            ) {
-                Ok(msg) => msg,
-                Err((status, msg)) => {
-                    write_error_response(&mut stream, status, msg);
-                    return;
-                }
-            };
-            let signature = match hex::decode(&message.signature) {
-                Ok(bytes) if bytes.len() == 64 => bytes,
-                _ => {
-                    write_error_response(&mut stream, 400, "invalid signature encoding");
-                    return;
-                }
-            };
-            let manager_id = message.envelope.device_id.clone();
-            let now = chrono::Utc::now().timestamp();
-            let claim_res = store.with_conn_mut(|conn| {
-                device_pairing::verify_and_claim_paired(
-                    conn,
-                    &message.envelope,
-                    &signature,
-                    message.payload_json.as_bytes(),
-                    &manager_id,
-                    MessageKind::Command,
-                    now,
-                )
-            });
-            let _claimed = match claim_res {
-                Ok(Some(claimed)) => claimed,
-                Ok(None) => {
-                    write_error_response(&mut stream, 400, "signed preset command is a replay");
-                    return;
-                }
-                Err(err) => {
-                    write_error_response(&mut stream, 400, format!("{err:#}"));
-                    return;
-                }
-            };
-            let payload: SignedPresetCommandPayload =
-                match serde_json::from_str(&message.payload_json) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        write_error_response(
-                            &mut stream,
-                            400,
-                            format!("invalid signed preset command payload JSON: {err}"),
-                        );
-                        return;
-                    }
-                };
-            if payload.schema != DIRECT_PROTOCOL_VERSION {
-                write_error_response(
-                    &mut stream,
-                    400,
-                    format!("unsupported preset command schema {}", payload.schema),
-                );
+                store,
+                "preset command",
+                |p| (p.schema, &p.issued_by, &p.target_device),
+            ) else {
                 return;
-            }
-            if payload.issued_by != manager_id {
-                write_error_response(
-                    &mut stream,
-                    400,
-                    "preset command issuer does not match envelope signer",
-                );
-                return;
-            }
-            let local_device_id = match devices::local_device_id(store) {
-                Ok(id) => id,
-                Err(err) => {
-                    write_error_response(&mut stream, 500, format!("{err:#}"));
-                    return;
-                }
             };
-            if payload.target_device != local_device_id {
-                write_error_response(
-                    &mut stream,
-                    400,
-                    format!(
-                        "preset command target_device {:?} does not match this device {:?}",
-                        payload.target_device, local_device_id
-                    ),
-                );
-                return;
-            }
             let outcome = match execute_preset_op_on_daemon(store, hermes_discovery_home, payload.op) {
                 Ok(outcome) => outcome,
                 Err(err) => {
@@ -1467,6 +2377,200 @@ fn handle_daemon_connection(
                 applied: outcome.applied,
                 skipped: outcome.skipped,
                 errors: outcome.errors,
+                state_snapshot,
+            };
+            write_json_response(&mut stream, 200, &resp);
+        }
+        ("POST", "/v1/hermes-bundled") => {
+            let Some(payload) = verify_signed_control_request::<SignedHermesBundledCommandPayload>(
+                &mut stream,
+                &mut reader,
+                &headers,
+                store,
+                "hermes bundled command",
+                |p| (p.schema, &p.issued_by, &p.target_device),
+            ) else {
+                return;
+            };
+            if let Err(err) = devices::validate_agent_key(&payload.agent_key) {
+                write_error_response(&mut stream, 400, format!("{err:#}"));
+                return;
+            }
+            if !device_executor::is_hermes_instance_key(&payload.agent_key) {
+                write_error_response(
+                    &mut stream,
+                    400,
+                    format!(
+                        "agent {:?} does not support Hermes bundled skills",
+                        payload.agent_key
+                    ),
+                );
+                return;
+            }
+            if let Err(err) = validate_hermes_bundled_skill_name(&payload.skill_name) {
+                write_error_response(&mut stream, 400, format!("{err:#}"));
+                return;
+            }
+            let authorized = match collect_authorized_agents(store, hermes_discovery_home) {
+                Ok(list) => list,
+                Err(err) => {
+                    write_error_response(&mut stream, 500, format!("{err:#}"));
+                    return;
+                }
+            };
+            let Some((_, skills_dir)) = authorized
+                .into_iter()
+                .find(|(info, _)| info.key == payload.agent_key)
+            else {
+                write_error_response(
+                    &mut stream,
+                    400,
+                    format!("Hermes agent {:?} is not authorized on this device", payload.agent_key),
+                );
+                return;
+            };
+            let bundled_names = match device_executor::read_hermes_bundled_manifest(&skills_dir) {
+                Ok(names) => names,
+                Err(err) => {
+                    write_error_response(&mut stream, 500, format!("{err:#}"));
+                    return;
+                }
+            };
+            if !bundled_names.contains(&payload.skill_name) {
+                write_error_response(
+                    &mut stream,
+                    400,
+                    format!(
+                        "skill {:?} is not in {}'s bundled manifest",
+                        payload.skill_name, payload.agent_key
+                    ),
+                );
+                return;
+            }
+            if payload.skill_name == "hermes-agent" && !payload.enabled {
+                write_error_response(
+                    &mut stream,
+                    400,
+                    "essential skill hermes-agent cannot be disabled",
+                );
+                return;
+            }
+            let Some(profile_home) = skills_dir.parent() else {
+                write_error_response(&mut stream, 500, "Hermes skills directory has no parent");
+                return;
+            };
+            if let Err(err) = set_hermes_bundled_skill_enabled(
+                &profile_home.join("config.yaml"),
+                &payload.skill_name,
+                payload.enabled,
+            ) {
+                write_error_response(&mut stream, 500, format!("{err:#}"));
+                return;
+            }
+            let state_snapshot = match collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            ) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    write_error_response(
+                        &mut stream,
+                        500,
+                        format!(
+                            "hermes bundled skill updated, but collecting updated state failed: {err:#}"
+                        ),
+                    );
+                    return;
+                }
+            };
+            let resp = DirectHermesBundledResponse {
+                ok: true,
+                agent_key: payload.agent_key,
+                skill_name: payload.skill_name,
+                enabled: payload.enabled,
+                state_snapshot,
+            };
+            write_json_response(&mut stream, 200, &resp);
+        }
+        ("POST", "/v1/agents") => {
+            let Some(payload) = verify_signed_control_request::<SignedAgentAuthCommandPayload>(
+                &mut stream,
+                &mut reader,
+                &headers,
+                store,
+                "agent auth command",
+                |p| (p.schema, &p.issued_by, &p.target_device),
+            ) else {
+                return;
+            };
+            if let Err(err) = devices::validate_agent_key(&payload.agent_key) {
+                write_error_response(&mut stream, 400, format!("{err:#}"));
+                return;
+            }
+            if payload.agent_key == "hermes" && hermes_discovery_home.is_some() {
+                let res = if payload.enabled {
+                    store.delete_setting(HERMES_DISCOVERY_DISABLED_SETTING)
+                } else {
+                    store
+                        .set_setting(HERMES_DISCOVERY_DISABLED_SETTING, "true")
+                        .and_then(|()| store.delete_setting(&format!("{AGENT_AUTH_PREFIX}hermes")))
+                };
+                if let Err(err) = res {
+                    write_error_response(&mut stream, 500, format!("{err:#}"));
+                    return;
+                }
+            } else {
+                let adapter = tool_adapters::all_tool_adapters(store)
+                    .into_iter()
+                    .find(|a| a.key == payload.agent_key);
+                let Some(adapter) = adapter else {
+                    write_error_response(
+                        &mut stream,
+                        400,
+                        format!("unknown agent key {:?}", payload.agent_key),
+                    );
+                    return;
+                };
+                let skills_dir = adapter.skills_dir();
+                if !skills_dir.is_absolute() {
+                    write_error_response(
+                        &mut stream,
+                        400,
+                        format!("resolved skills_dir for {:?} is not absolute", payload.agent_key),
+                    );
+                    return;
+                }
+                let auth_key = format!("{AGENT_AUTH_PREFIX}{}", payload.agent_key);
+                let res = if payload.enabled {
+                    store.set_setting(&auth_key, &skills_dir.to_string_lossy())
+                } else {
+                    store.delete_setting(&auth_key)
+                };
+                if let Err(err) = res {
+                    write_error_response(&mut stream, 500, format!("{err:#}"));
+                    return;
+                }
+            }
+            let state_snapshot = match collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            ) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    write_error_response(
+                        &mut stream,
+                        500,
+                        format!("agent auth updated, but collecting updated state failed: {err:#}"),
+                    );
+                    return;
+                }
+            };
+            let resp = DirectAgentAuthResponse {
+                ok: true,
+                agent_key: payload.agent_key,
+                enabled: payload.enabled,
                 state_snapshot,
             };
             write_json_response(&mut stream, 200, &resp);
@@ -1831,6 +2935,14 @@ pub fn import_direct_snapshot(store: &SkillStore, snapshot: &DirectStateSnapshot
         &presets_key(&snapshot.device_id)?,
         &serde_json::to_string(&snapshot.presets)?,
     )?;
+    store.set_setting(
+        &hermes_bundled_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.hermes_bundled)?,
+    )?;
+    store.set_setting(
+        &available_tools_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.available_tools)?,
+    )?;
     Ok(())
 }
 
@@ -2061,6 +3173,25 @@ pub fn execute_direct_command(
     Ok(row)
 }
 
+fn sign_control_message<P: Serialize>(
+    identity: &device_identity::DeviceIdentity,
+    payload: &P,
+) -> Result<SignedChannelMessage> {
+    let payload_json = serde_json::to_string(payload)?;
+    let now = chrono::Utc::now().timestamp();
+    let signed = identity.sign_message(
+        MessageKind::Command,
+        payload_json.clone().into_bytes(),
+        now,
+        300,
+    )?;
+    Ok(SignedChannelMessage {
+        envelope: signed.envelope,
+        signature: hex::encode(signed.signature),
+        payload_json,
+    })
+}
+
 pub fn execute_remote_preset_op(
     store: &SkillStore,
     tunnels: &SshTunnelManager,
@@ -2079,22 +3210,85 @@ pub fn execute_remote_preset_op(
         issued_by: identity.device_id.clone(),
         op,
     };
-    let payload_json = serde_json::to_string(&payload)?;
-    let now = chrono::Utc::now().timestamp();
-    let signed = identity.sign_message(
-        MessageKind::Command,
-        payload_json.clone().into_bytes(),
-        now,
-        300,
-    )?;
-    let message = SignedChannelMessage {
-        envelope: signed.envelope,
-        signature: hex::encode(signed.signature),
-        payload_json,
-    };
+    let message = sign_control_message(&identity, &payload)?;
 
     let response: DirectPresetResponse =
         send_json_post(tunnels, device_id, &config, "/v1/presets", &message)?;
+    if response.state_snapshot.device_id != device_id {
+        bail!(
+            "remote device reported id {:?}, expected {:?}",
+            response.state_snapshot.device_id,
+            device_id
+        );
+    }
+    import_direct_snapshot(store, &response.state_snapshot)?;
+    Ok(response)
+}
+
+pub fn send_direct_hermes_bundled_toggle(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    agent_key: &str,
+    skill_name: &str,
+    enabled: bool,
+) -> Result<DirectHermesBundledResponse> {
+    devices::validate_device_id(device_id)?;
+    devices::validate_agent_key(agent_key)?;
+    validate_hermes_bundled_skill_name(skill_name)?;
+    let config = get_direct_config(store, device_id)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("direct connection is disabled for {device_id}");
+    }
+    let identity = device_identity::ensure_identity(store)?;
+    let payload = SignedHermesBundledCommandPayload {
+        schema: DIRECT_PROTOCOL_VERSION,
+        target_device: device_id.trim().to_string(),
+        issued_by: identity.device_id.clone(),
+        agent_key: agent_key.trim().to_string(),
+        skill_name: skill_name.trim().to_string(),
+        enabled,
+    };
+    let message = sign_control_message(&identity, &payload)?;
+
+    let response: DirectHermesBundledResponse =
+        send_json_post(tunnels, device_id, &config, "/v1/hermes-bundled", &message)?;
+    if response.state_snapshot.device_id != device_id {
+        bail!(
+            "remote device reported id {:?}, expected {:?}",
+            response.state_snapshot.device_id,
+            device_id
+        );
+    }
+    import_direct_snapshot(store, &response.state_snapshot)?;
+    Ok(response)
+}
+
+pub fn send_direct_agent_auth_toggle(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    agent_key: &str,
+    enabled: bool,
+) -> Result<DirectAgentAuthResponse> {
+    devices::validate_device_id(device_id)?;
+    devices::validate_agent_key(agent_key)?;
+    let config = get_direct_config(store, device_id)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("direct connection is disabled for {device_id}");
+    }
+    let identity = device_identity::ensure_identity(store)?;
+    let payload = SignedAgentAuthCommandPayload {
+        schema: DIRECT_PROTOCOL_VERSION,
+        target_device: device_id.trim().to_string(),
+        issued_by: identity.device_id.clone(),
+        agent_key: agent_key.trim().to_string(),
+        enabled,
+    };
+    let message = sign_control_message(&identity, &payload)?;
+
+    let response: DirectAgentAuthResponse =
+        send_json_post(tunnels, device_id, &config, "/v1/agents", &message)?;
     if response.state_snapshot.device_id != device_id {
         bail!(
             "remote device reported id {:?}, expected {:?}",
@@ -2999,5 +4193,490 @@ mod tests {
         assert!(get_remote_presets(&manager_store, "dev-remote-e470c")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn hermes_config_yaml_updater_preserves_comments_and_ignores_plugins_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // Case 1: 0 extra indent on `-` relative to `disabled:`, plus `plugins:\n  disabled: []`
+        // and `platform_disabled:` and comments everywhere.
+        let case1 = temp.path().join("case1.yaml");
+        let case1_raw = "\
+# Top comment
+plugins:
+  disabled: [] # must stay untouched
+skills:
+  # Skills comment
+  external_dirs:
+  - /opt/custom
+  disabled:
+  - alpha # keep inline comment
+  - beta
+  platform_disabled:
+  - gamma
+";
+        std::fs::write(&case1, case1_raw).unwrap();
+        set_hermes_bundled_skill_enabled(&case1, "delta", false).unwrap();
+        let after1 = std::fs::read_to_string(&case1).unwrap();
+        assert!(after1.contains("# Top comment"));
+        assert!(after1.contains("plugins:\n  disabled: [] # must stay untouched"));
+        assert!(after1.contains("  # Skills comment"));
+        assert!(after1.contains("  - alpha # keep inline comment\n  - beta\n  - delta\n"));
+        assert!(after1.contains("  platform_disabled:\n  - gamma\n"));
+
+        // Re-enabling all disabled items collapses `skills.disabled` back to `[]`
+        set_hermes_bundled_skill_enabled(&case1, "alpha", true).unwrap();
+        set_hermes_bundled_skill_enabled(&case1, "beta", true).unwrap();
+        set_hermes_bundled_skill_enabled(&case1, "delta", true).unwrap();
+        let collapsed1 = std::fs::read_to_string(&case1).unwrap();
+        assert!(collapsed1.contains("skills:\n  # Skills comment\n  external_dirs:\n  - /opt/custom\n  disabled: []\n  platform_disabled:\n  - gamma\n"));
+        assert!(read_hermes_skills_disabled_from_yaml(&collapsed1).is_empty());
+
+        // Case 2: +2 extra indent on `-` relative to `disabled:` (ppt-maker style)
+        let case2 = temp.path().join("case2.yaml");
+        let case2_raw = "\
+plugins:\r
+  disabled: []\r
+skills:\r
+  disabled:\r
+    - one\r
+    - two\r
+";
+        std::fs::write(&case2, case2_raw).unwrap();
+        set_hermes_bundled_skill_enabled(&case2, "three", false).unwrap();
+        let after2 = std::fs::read_to_string(&case2).unwrap();
+        assert!(after2.contains("\r\n"), "CRLF line endings should be preserved");
+        assert!(after2.contains("  disabled:\r\n    - one\r\n    - two\r\n    - three\r\n"));
+        set_hermes_bundled_skill_enabled(&case2, "two", true).unwrap();
+        let after2_del = std::fs::read_to_string(&case2).unwrap();
+        let disabled2 = read_hermes_skills_disabled_from_yaml(&after2_del);
+        assert_eq!(
+            disabled2,
+            ["one".to_string(), "three".to_string()].into_iter().collect()
+        );
+
+        // Case 3: inline empty `disabled: []` -> multiline -> back to `disabled: []`
+        let case3 = temp.path().join("case3.yaml");
+        std::fs::write(&case3, "plugins:\n  disabled: []\nskills:\n  disabled: []\n").unwrap();
+        set_hermes_bundled_skill_enabled(&case3, "apple-notes", false).unwrap();
+        let after3 = std::fs::read_to_string(&case3).unwrap();
+        assert_eq!(
+            after3,
+            "plugins:\n  disabled: []\nskills:\n  disabled:\n  - apple-notes\n"
+        );
+        set_hermes_bundled_skill_enabled(&case3, "apple-notes", true).unwrap();
+        let after3_back = std::fs::read_to_string(&case3).unwrap();
+        assert_eq!(
+            after3_back,
+            "plugins:\n  disabled: []\nskills:\n  disabled: []\n"
+        );
+
+        // Case 4: `skills:` exists without a `disabled:` key
+        let case4 = temp.path().join("case4.yaml");
+        std::fs::write(&case4, "skills:\n  external_dirs:\n  - /tmp/x\nplugins:\n  disabled: []\n").unwrap();
+        set_hermes_bundled_skill_enabled(&case4, "coding-agent", false).unwrap();
+        let after4 = std::fs::read_to_string(&case4).unwrap();
+        assert_eq!(
+            after4,
+            "skills:\n  external_dirs:\n  - /tmp/x\n  disabled:\n  - coding-agent\nplugins:\n  disabled: []\n"
+        );
+
+        // Case 5: missing file and file without `skills:` section
+        let case5_missing = temp.path().join("nested").join("config.yaml");
+        set_hermes_bundled_skill_enabled(&case5_missing, "gh-pr", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&case5_missing).unwrap(),
+            "skills:\n  disabled:\n  - gh-pr\n"
+        );
+
+        let case5_no_skills = temp.path().join("no_skills.yaml");
+        std::fs::write(&case5_no_skills, "# header\nplugins:\n  disabled: []\n").unwrap();
+        set_hermes_bundled_skill_enabled(&case5_no_skills, "gh-pr", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&case5_no_skills).unwrap(),
+            "# header\nplugins:\n  disabled: []\nskills:\n  disabled:\n  - gh-pr\n"
+        );
+    }
+
+    #[test]
+    fn direct_daemon_hermes_bundled_toggle_and_agent_auth_e2e() {
+        let _guard = central_repo::test_base_dir_lock();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote_base = remote_dir.path().join("sm-base");
+        std::fs::create_dir_all(remote_base.join("skills")).unwrap();
+        let _override = OverrideGuard::set(&remote_base);
+
+        let hermes_home = remote_dir.path().join(".hermes");
+        let main_skills = hermes_home.join("skills");
+        let shared_skills = hermes_home.join("shared-skills");
+        let ppt_skills = hermes_home.join("profiles").join("ppt-maker").join("skills");
+        std::fs::create_dir_all(&main_skills).unwrap();
+        std::fs::create_dir_all(&shared_skills).unwrap();
+        std::fs::create_dir_all(&ppt_skills).unwrap();
+
+        std::fs::write(
+            main_skills.join(".bundled_manifest"),
+            "hermes-agent:111\ngithub-pr:222\nother-os-skill:333\napple-notes:444\n",
+        )
+        .unwrap();
+        let write_bundled = |root: &Path, cat: &str, name: &str, body: &str| {
+            let dir = if cat.is_empty() {
+                root.join(name)
+            } else {
+                root.join(cat).join(name)
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        };
+        write_bundled(
+            &main_skills,
+            "software-development",
+            "hermes-agent",
+            "---\nname: hermes-agent\ndescription: Core agent skill\n---\n",
+        );
+        write_bundled(
+            &main_skills,
+            "productivity",
+            "github-pr",
+            "---\nname: github-pr\ndescription: Manage PRs\n---\n",
+        );
+        write_bundled(
+            &main_skills,
+            "os-specific",
+            "other-os-skill",
+            "---\nname: other-os-skill\ndescription: Foreign OS\nplatforms: [plan9]\n---\n",
+        );
+        write_bundled(
+            &main_skills,
+            "apple",
+            "apple-notes",
+            "---\nname: apple-notes\ndescription: Apple Notes\nplatforms: [macos]\n---\n",
+        );
+
+        std::fs::write(
+            hermes_home.join("config.yaml"),
+            "plugins:\n  disabled: []\nskills:\n  disabled: []\n",
+        )
+        .unwrap();
+
+        let remote_store = Arc::new(SkillStore::new(&remote_dir.path().join("remote.db")).unwrap());
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-remote-e470c")
+            .unwrap();
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_NAME, "E470C")
+            .unwrap();
+        let remote_identity = device_identity::ensure_identity(&remote_store).unwrap();
+
+        let manager_dir = tempfile::tempdir().unwrap();
+        let manager_store = SkillStore::new(&manager_dir.path().join("manager.db")).unwrap();
+        manager_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-manager-win")
+            .unwrap();
+        let manager_identity = device_identity::ensure_identity(&manager_store).unwrap();
+
+        let manager_manifest = manager_identity
+            .pairing_manifest(&[MessageKind::Command])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &remote_store,
+            &serde_json::to_string(&manager_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let remote_manifest = remote_identity
+            .pairing_manifest(&[MessageKind::Receipt])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &manager_store,
+            &serde_json::to_string(&remote_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop_thread = stop.clone();
+        let store_thread = remote_store.clone();
+        let token = "test-bundled-and-agents-token";
+        let options = DaemonOptions {
+            allowed_roots: Vec::new(),
+            token: Some(token.to_string()),
+            hermes_discovery_home: Some(hermes_home.clone()),
+        };
+        let server_thread = std::thread::spawn(move || {
+            serve_daemon_with_stop_and_options(
+                &store_thread,
+                "127.0.0.1:0",
+                &options,
+                Some(&stop_thread),
+                Some(tx),
+            )
+            .unwrap();
+        });
+        struct StopGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                if let Some(h) = self.1.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _stop_guard = StopGuard(stop, Some(server_thread));
+
+        let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        manager_store
+            .upsert_device(&DeviceRow {
+                id: "dev-remote-e470c".to_string(),
+                name: "E470C".to_string(),
+                platform: Some("linux".to_string()),
+                created_at: 1,
+                last_seen_at: None,
+                last_state_commit: None,
+            })
+            .unwrap();
+        let tunnels = SshTunnelManager::new();
+        save_direct_config(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: addr.port(),
+                base_url: Some(base_url),
+                bearer_token: Some(token.to_string()),
+                clear_token: false,
+                insecure_skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+
+        // 1. /v1/state returns hermes_bundled (filtering OS-mismatched skills, marking hermes-agent essential)
+        // and available_tools.
+        let snap = refresh_device_direct(&manager_store, &tunnels, "dev-remote-e470c").unwrap();
+        let bundled = snap
+            .hermes_bundled
+            .get("hermes")
+            .expect("hermes bundled skills should be present");
+        assert!(!bundled.iter().any(|s| s.name == "other-os-skill"));
+        if cfg!(not(target_os = "macos")) {
+            assert!(!bundled.iter().any(|s| s.name == "apple-notes"));
+        }
+        let essential = bundled
+            .iter()
+            .find(|s| s.name == "hermes-agent")
+            .expect("hermes-agent should be listed");
+        assert!(essential.essential);
+        assert!(essential.enabled);
+        assert_eq!(essential.category, "software-development");
+
+        let gh = bundled
+            .iter()
+            .find(|s| s.name == "github-pr")
+            .expect("github-pr should be listed");
+        assert!(!gh.essential);
+        assert!(gh.enabled);
+        assert_eq!(gh.category, "productivity");
+
+        let hermes_opt = snap
+            .available_tools
+            .iter()
+            .find(|t| t.key == "hermes")
+            .expect("hermes aggregate tool option should be present");
+        assert!(hermes_opt.managed_by_hermes_discovery);
+        assert!(hermes_opt.detected);
+        assert!(hermes_opt.authorized);
+
+        // Cached in manager SQLite settings
+        assert_eq!(
+            get_hermes_bundled(&manager_store, "dev-remote-e470c")
+                .unwrap()
+                .get("hermes")
+                .unwrap()
+                .len(),
+            bundled.len()
+        );
+        assert!(!get_available_tools(&manager_store, "dev-remote-e470c")
+            .unwrap()
+            .is_empty());
+
+        // 2. POST /v1/hermes-bundled toggles github-pr off and back on, rejects disabling hermes-agent,
+        // and rejects replay.
+        let disabled_resp = send_direct_hermes_bundled_toggle(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "hermes",
+            "github-pr",
+            false,
+        )
+        .unwrap();
+        assert!(disabled_resp.ok);
+        assert!(!disabled_resp.enabled);
+        assert!(
+            !disabled_resp
+                .state_snapshot
+                .hermes_bundled
+                .get("hermes")
+                .unwrap()
+                .iter()
+                .find(|s| s.name == "github-pr")
+                .unwrap()
+                .enabled
+        );
+        let cfg_text = std::fs::read_to_string(hermes_home.join("config.yaml")).unwrap();
+        assert!(cfg_text.contains("plugins:\n  disabled: []"));
+        assert!(cfg_text.contains("skills:\n  disabled:\n  - github-pr"));
+
+        let enabled_resp = send_direct_hermes_bundled_toggle(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "hermes",
+            "github-pr",
+            true,
+        )
+        .unwrap();
+        assert!(enabled_resp
+            .state_snapshot
+            .hermes_bundled
+            .get("hermes")
+            .unwrap()
+            .iter()
+            .find(|s| s.name == "github-pr")
+            .unwrap()
+            .enabled);
+        let cfg_text2 = std::fs::read_to_string(hermes_home.join("config.yaml")).unwrap();
+        assert!(cfg_text2.contains("skills:\n  disabled: []"));
+
+        let essential_err = send_direct_hermes_bundled_toggle(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "hermes",
+            "hermes-agent",
+            false,
+        )
+        .unwrap_err();
+        assert!(essential_err.to_string().contains("essential"));
+
+        // Replay test on /v1/hermes-bundled
+        let replay_payload = SignedHermesBundledCommandPayload {
+            schema: DIRECT_PROTOCOL_VERSION,
+            target_device: "dev-remote-e470c".to_string(),
+            issued_by: manager_identity.device_id.clone(),
+            agent_key: "hermes".to_string(),
+            skill_name: "github-pr".to_string(),
+            enabled: false,
+        };
+        let replay_msg = sign_control_message(&manager_identity, &replay_payload).unwrap();
+        let cfg = get_direct_config(&manager_store, "dev-remote-e470c").unwrap();
+        let first_ok: DirectHermesBundledResponse =
+            send_json_post(&tunnels, "dev-remote-e470c", &cfg, "/v1/hermes-bundled", &replay_msg)
+                .unwrap();
+        assert!(first_ok.ok);
+        let replay_err = send_json_post::<_, DirectHermesBundledResponse>(
+            &tunnels,
+            "dev-remote-e470c",
+            &cfg,
+            "/v1/hermes-bundled",
+            &replay_msg,
+        )
+        .unwrap_err();
+        assert!(replay_err.to_string().contains("replay"));
+
+        // 3. POST /v1/agents authorizes claude_code, disables it, and toggles hermes discovery off/on.
+        let auth_claude = send_direct_agent_auth_toggle(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "claude_code",
+            true,
+        )
+        .unwrap();
+        assert!(auth_claude
+            .state_snapshot
+            .authorized_agents
+            .iter()
+            .any(|a| a.key == "claude_code"));
+        assert!(auth_claude
+            .state_snapshot
+            .available_tools
+            .iter()
+            .find(|t| t.key == "claude_code")
+            .unwrap()
+            .authorized);
+
+        let unauth_claude = send_direct_agent_auth_toggle(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "claude_code",
+            false,
+        )
+        .unwrap();
+        assert!(!unauth_claude
+            .state_snapshot
+            .authorized_agents
+            .iter()
+            .any(|a| a.key == "claude_code"));
+        assert!(unauth_claude
+            .state_snapshot
+            .available_tools
+            .iter()
+            .find(|t| t.key == "claude_code")
+            .map_or(true, |t| !t.authorized));
+
+        let hermes_off = send_direct_agent_auth_toggle(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "hermes",
+            false,
+        )
+        .unwrap();
+        assert!(!hermes_off
+            .state_snapshot
+            .authorized_agents
+            .iter()
+            .any(|a| a.key == "hermes" || a.key.starts_with("hermes-")));
+        assert!(!hermes_off
+            .state_snapshot
+            .available_tools
+            .iter()
+            .find(|t| t.key == "hermes")
+            .unwrap()
+            .authorized);
+
+        let hermes_on = send_direct_agent_auth_toggle(
+            &manager_store,
+            &tunnels,
+            "dev-remote-e470c",
+            "hermes",
+            true,
+        )
+        .unwrap();
+        assert!(hermes_on
+            .state_snapshot
+            .authorized_agents
+            .iter()
+            .any(|a| a.key == "hermes"));
+        assert!(hermes_on
+            .state_snapshot
+            .authorized_agents
+            .iter()
+            .any(|a| a.key == "hermes-ppt-maker"));
+        assert!(hermes_on
+            .state_snapshot
+            .available_tools
+            .iter()
+            .find(|t| t.key == "hermes")
+            .unwrap()
+            .authorized);
     }
 }

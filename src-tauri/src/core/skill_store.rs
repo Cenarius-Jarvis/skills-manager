@@ -815,6 +815,12 @@ impl SkillStore {
         Ok(())
     }
 
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn remap_tool_key_references(&self, old_key: &str, new_key: &str) -> Result<()> {
         if old_key == new_key {
             return Ok(());

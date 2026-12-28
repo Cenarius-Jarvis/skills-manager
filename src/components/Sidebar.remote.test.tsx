@@ -231,32 +231,44 @@ describe("Sidebar in remote device view", () => {
       )
     );
 
-    // Top-level harness agents appear in Global Workspace.
+    // Top-level harness agents appear in Global Workspace, including hermes-shared labeled "Hermes".
     const globalList = host.querySelector('[data-testid="sidebar-remote-agents"]');
     expect(globalList).not.toBeNull();
     const codexBtn = globalList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-codex"]');
-    const hermesMainBtn = globalList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes"]');
     const hermesSharedBtn = globalList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes-shared"]');
     expect(codexBtn?.textContent).toContain("Codex");
     expect(codexBtn?.textContent).toContain("1");
-    expect(hermesMainBtn?.textContent).toContain("Hermes Agent");
-    expect(hermesSharedBtn?.textContent).toContain("Hermes Shared");
+    expect(hermesSharedBtn?.textContent).toContain("Hermes");
+    expect(hermesSharedBtn?.textContent).not.toContain("Hermes Shared");
     expect(hermesSharedBtn?.textContent).toContain("0");
-    // Hermes sub-agents are NOT in the top-level Harness list.
+    expect(hermesSharedBtn?.querySelector("img")?.getAttribute("src")).toBe("/agent-icons/hermes.png");
+    // Hermes instances (default + sub-agents) are NOT in the Global Workspace list.
+    expect(globalList?.querySelector('[data-testid="sidebar-remote-agent-hermes"]')).toBeNull();
     expect(globalList?.querySelector('[data-testid="sidebar-remote-agent-hermes-ppt-maker"]')).toBeNull();
 
-    // Hermes sub-agents appear in their own Hermes Agents section with short names.
+    // Hermes instances appear in Project Workspaces: `default` first, then sub-agents alphabetically.
     const hermesList = host.querySelector('[data-testid="sidebar-remote-hermes-agents"]');
     expect(hermesList).not.toBeNull();
+    const projectButtons = Array.from(hermesList?.querySelectorAll("button") ?? []);
+    expect(projectButtons.map((b) => b.getAttribute("data-testid"))).toEqual([
+      "sidebar-remote-agent-hermes",
+      "sidebar-remote-agent-hermes-agent-hr",
+      "sidebar-remote-agent-hermes-ppt-maker",
+    ]);
+    const hermesMainBtn = hermesList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes"]');
     const pptBtn = hermesList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes-ppt-maker"]');
     const hrBtn = hermesList?.querySelector<HTMLButtonElement>('[data-testid="sidebar-remote-agent-hermes-agent-hr"]');
+    expect(hermesMainBtn?.textContent).toContain("default");
+    expect(hermesMainBtn?.querySelector("img")?.getAttribute("src")).toBe("/agent-icons/hermes.png");
     expect(pptBtn?.textContent).toContain("ppt-maker");
     expect(pptBtn?.textContent).not.toContain("Hermes ppt-maker");
+    expect(pptBtn?.querySelector("img")?.getAttribute("src")).toBe("/agent-icons/hermes.png");
     expect(hrBtn?.textContent).toContain("agent-hr");
 
     // Local-only Projects and Presets are hidden when viewing a remote device.
     expect(host.textContent).not.toContain("Local Project");
     expect(host.textContent).not.toContain("Local Preset");
+    expect(host.textContent).toContain("sidebar.projects");
 
     // Remote presets section renders remote preset and navigates on click.
     const presetsList = host.querySelector('[data-testid="sidebar-remote-presets"]');

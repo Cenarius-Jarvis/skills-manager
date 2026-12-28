@@ -7,11 +7,17 @@ export interface MergedRemoteAgent {
   deployedSkills: string[];
 }
 
-const AGENT_PRIORITY = ["codex", "hermes", "hermes-shared", "claude_code", "cursor", "openclaw"];
+const HARNESS_PRIORITY = [
+  "codex",
+  "claude_code",
+  "antigravity",
+  "opencode",
+  "hermes-shared",
+];
 
-function agentSortRank(key: string): number {
-  const idx = AGENT_PRIORITY.indexOf(key);
-  return idx === -1 ? AGENT_PRIORITY.length : idx;
+function harnessSortRank(key: string): number {
+  const idx = HARNESS_PRIORITY.indexOf(key);
+  return idx === -1 ? HARNESS_PRIORITY.length : idx;
 }
 
 export function mergeRemoteAgents(device: DeviceWithStatus): MergedRemoteAgent[] {
@@ -45,7 +51,7 @@ export function mergeRemoteAgents(device: DeviceWithStatus): MergedRemoteAgent[]
 
   return Array.from(map.values())
     .sort((a, b) => {
-      const rankDiff = agentSortRank(a.key) - agentSortRank(b.key);
+      const rankDiff = harnessSortRank(a.key) - harnessSortRank(b.key);
       if (rankDiff !== 0) return rankDiff;
       return a.displayName.localeCompare(b.displayName);
     })
@@ -55,6 +61,17 @@ export function mergeRemoteAgents(device: DeviceWithStatus): MergedRemoteAgent[]
       rootPath: entry.rootPath,
       deployedSkills: Array.from(entry.skills).sort((a, b) => a.localeCompare(b)),
     }));
+}
+
+export function isHermesSharedAgent(agent: MergedRemoteAgent): boolean {
+  return agent.key === "hermes-shared";
+}
+
+export function isHermesInstanceAgent(agent: MergedRemoteAgent): boolean {
+  return (
+    agent.key === "hermes" ||
+    (agent.key.startsWith("hermes-") && agent.key !== "hermes-shared")
+  );
 }
 
 export function isHermesProfileAgent(agent: MergedRemoteAgent): boolean {
@@ -73,23 +90,43 @@ export function getHermesProfileShortName(agent: MergedRemoteAgent): string {
   return trimmedName || agent.key;
 }
 
+export function getRemoteAgentLabel(agent: MergedRemoteAgent): string {
+  if (agent.key === "hermes-shared") return "Hermes";
+  if (agent.key === "hermes") return "default";
+  if (agent.key.startsWith("hermes-")) return getHermesProfileShortName(agent);
+  return agent.displayName;
+}
+
 export function partitionRemoteAgents(agents: MergedRemoteAgent[]): {
   harnessAgents: MergedRemoteAgent[];
+  projectAgents: MergedRemoteAgent[];
+  /** Alias for `projectAgents` retained for backwards compatibility. */
   hermesProfileAgents: MergedRemoteAgent[];
 } {
   const harnessAgents: MergedRemoteAgent[] = [];
-  const hermesProfileAgents: MergedRemoteAgent[] = [];
+  const projectAgents: MergedRemoteAgent[] = [];
   for (const agent of agents) {
-    if (isHermesProfileAgent(agent)) {
-      hermesProfileAgents.push(agent);
+    if (isHermesInstanceAgent(agent)) {
+      projectAgents.push(agent);
     } else {
       harnessAgents.push(agent);
     }
   }
-  hermesProfileAgents.sort((a, b) =>
-    getHermesProfileShortName(a).localeCompare(getHermesProfileShortName(b))
-  );
-  return { harnessAgents, hermesProfileAgents };
+  harnessAgents.sort((a, b) => {
+    const rankDiff = harnessSortRank(a.key) - harnessSortRank(b.key);
+    if (rankDiff !== 0) return rankDiff;
+    return getRemoteAgentLabel(a).localeCompare(getRemoteAgentLabel(b));
+  });
+  projectAgents.sort((a, b) => {
+    if (a.key === "hermes" && b.key !== "hermes") return -1;
+    if (b.key === "hermes" && a.key !== "hermes") return 1;
+    return getRemoteAgentLabel(a).localeCompare(getRemoteAgentLabel(b));
+  });
+  return {
+    harnessAgents,
+    projectAgents,
+    hermesProfileAgents: projectAgents,
+  };
 }
 
 export type RemoteTransportKind =

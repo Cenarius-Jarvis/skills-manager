@@ -1162,6 +1162,8 @@ pub fn run() {
             commands::devices::devices_test_direct_connection,
             commands::devices::devices_refresh_device_direct,
             commands::devices::devices_remote_preset_action,
+            commands::devices::devices_toggle_hermes_bundled_skill,
+            commands::devices::devices_set_remote_agent_enabled,
             commands::devices::devices_set_channel_config,
             commands::devices::devices_add_device,
             commands::devices::devices_remove_device,
