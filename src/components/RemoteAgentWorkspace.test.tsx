@@ -566,4 +566,44 @@ describe("RemoteAgentWorkspace", () => {
       vi.useRealTimers();
     }
   });
+
+  it("marks skills already enabled in Hermes shared-skills as shared globally inside sub-agents", async () => {
+    const deviceWithShared: DeviceWithStatus = {
+      ...deviceFixture,
+      skill_records: [
+        ...deviceFixture.skill_records,
+        {
+          device_id: "dev-e470c",
+          agent_key: "hermes-shared",
+          skill_name: "alpha-skill",
+          content_hash: "h1",
+          deployed_at: 420,
+          reported_commit: "direct",
+        },
+      ],
+    };
+
+    await act(async () =>
+      root.render(
+        <MemoryRouter>
+          <RemoteAgentWorkspace
+            device={deviceWithShared}
+            agentKey="hermes-ppt-maker"
+            loading={false}
+            onRefresh={async () => {}}
+            onPageUpdated={() => {}}
+          />
+        </MemoryRouter>
+      )
+    );
+
+    const alphaCard = host.querySelector('[data-testid="remote-agent-skill-card-alpha-skill"]');
+    const betaCard = host.querySelector('[data-testid="remote-agent-skill-card-beta-skill"]');
+    expect(alphaCard?.querySelector('[data-testid="remote-agent-shared-badge-alpha-skill"]')?.textContent).toBe(
+      "devices.sharedGlobally"
+    );
+    expect(alphaCard?.textContent).not.toContain("devices.unassigned");
+    expect(betaCard?.querySelector('[data-testid="remote-agent-shared-badge-beta-skill"]')).toBeNull();
+    expect(betaCard?.textContent).toContain("devices.unassigned");
+  });
 });

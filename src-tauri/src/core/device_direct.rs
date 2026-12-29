@@ -5145,17 +5145,14 @@ skills:\r
             .unwrap();
         let manager_identity = device_identity::ensure_identity(&manager_store).unwrap();
         let _remote_identity = device_identity::ensure_identity(&remote_store).unwrap();
-        remote_store
-            .with_conn_mut(|conn| {
-                device_pairing::approve_peer(
-                    conn,
-                    &manager_identity.device_id,
-                    &manager_identity.key_id,
-                    &manager_identity.public_key,
-                    &[MessageKind::Command],
-                )
-            })
+        let manager_manifest = manager_identity
+            .pairing_manifest(&[MessageKind::Command])
             .unwrap();
+        device_identity::approve_pairing_manifest(
+            &remote_store,
+            &serde_json::to_string(&manager_manifest).unwrap(),
+        )
+        .unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);

@@ -284,6 +284,8 @@
     "hermesAgentsSection": "Hermes Agents",
     "hermesSharedTag": "全体共享",
     "hermesDefaultTag": "默认主 Agent",
+    "sharedGlobally": "全体已共享",
+    "sharedGloballyHint": "已在 Hermes（全体共享）中开启，对所有 Hermes Agent 自动生效，无需重复分配。",
     "localOnlySkill": "仅该目录",
     "localOnlyCannotToggleHint": "该技能仅存在于当前目录中，尚未收录到该设备的中央技能库，暂不支持在此切换。",
     "bundledSkills": {

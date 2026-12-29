@@ -284,6 +284,8 @@
     "hermesAgentsSection": "Hermes Agents",
     "hermesSharedTag": "Shared",
     "hermesDefaultTag": "Default main",
+    "sharedGlobally": "Shared globally",
+    "sharedGloballyHint": "Enabled in Hermes shared-skills; automatically active for all Hermes agents without duplicating symlinks.",
     "localOnlySkill": "Local only",
     "localOnlyCannotToggleHint": "This skill only exists in this directory and is not in the device's central library yet.",
     "bundledSkills": {

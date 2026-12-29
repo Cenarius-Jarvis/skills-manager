@@ -344,12 +344,12 @@ export function Sidebar() {
           <div className="mb-1.5 px-2.5 flex items-center gap-1">
             <button
               onClick={() => setGlobalWorkspaceOpen((v) => !v)}
-              className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none"
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
             >
               {globalWorkspaceOpen
-                ? <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
-                : <ChevronRight className="h-3 w-3 shrink-0 text-faint" />}
-              <span className="truncate text-[12px] font-semibold tracking-[0.01em] text-muted whitespace-nowrap">
+                ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" />
+                : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" />}
+              <span className="truncate text-[14px] leading-5 font-semibold tracking-[0.01em] text-secondary whitespace-nowrap">
                 {t("sidebar.globalWorkspace")}
               </span>
             </button>
@@ -363,14 +363,14 @@ export function Sidebar() {
                   <Link
                     to="/global-workspace"
                     className={cn(
-                      "mb-0.5 flex items-center gap-2 px-2.5 py-[7px] rounded-md text-[14px] leading-5 transition-colors outline-none",
+                      "mb-0.5 flex items-center gap-2 pl-4 pr-2.5 py-[6px] rounded-md text-[13px] leading-[18px] transition-colors outline-none",
                       isActive
                         ? "bg-surface-active font-medium text-primary"
                         : "text-tertiary hover:text-secondary hover:bg-surface-hover"
                     )}
                   >
                     <span className={cn(
-                      "flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-[4px] border",
+                      "flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[4px] border",
                       isActive
                         ? "border-accent/30 bg-accent/10 text-accent"
                         : "border-border bg-surface text-muted"
@@ -398,7 +398,7 @@ export function Sidebar() {
                           onClick={() => navigate(`/global-workspace/${agent.key}`)}
                           title={agent.displayName}
                           className={cn(
-                            "group flex w-full items-center gap-2 rounded-md px-2.5 py-[7px] text-left text-[14px] leading-5 transition-colors outline-none",
+                            "group flex w-full items-center gap-2 rounded-md pl-4 pr-2.5 py-[6px] text-left text-[13px] leading-[18px] transition-colors outline-none",
                             isActive
                               ? "bg-surface-active font-medium text-primary"
                               : "text-tertiary hover:bg-surface-hover hover:text-secondary"
@@ -408,7 +408,7 @@ export function Sidebar() {
                             agentKey={agent.key}
                             displayName={label}
                             className={cn(
-                              "h-[20px] w-[20px] rounded-[4px] border transition-colors",
+                              "h-[18px] w-[18px] rounded-[4px] border transition-colors",
                               isActive ? "border-accent/30 bg-accent/10" : "group-hover:border-border"
                             )}
                           />
@@ -416,7 +416,7 @@ export function Sidebar() {
                           <span className="ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end">
                             <span
                               className={cn(
-                                "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                "min-w-[18px] rounded-full px-1.5 text-center text-[11px] font-medium leading-[18px] tabular-nums",
                                 isActive
                                   ? "bg-accent-bg text-accent-light"
                                   : count > 0
@@ -460,7 +460,7 @@ export function Sidebar() {
                                   <button
                                     onClick={() => navigate(`/global-workspace/${tool.key}`)}
                                     className={cn(
-                                      "flex min-w-0 flex-1 items-center gap-2 px-2.5 py-[7px] text-left text-[14px] leading-5 outline-none",
+                                      "flex min-w-0 flex-1 items-center gap-2 pl-4 pr-2.5 py-[6px] text-left text-[13px] leading-[18px] outline-none",
                                       isActive ? "font-medium text-primary" : "text-tertiary group-hover:text-secondary"
                                     )}
                                   >
@@ -469,7 +469,7 @@ export function Sidebar() {
                                       iconOverride={tool.icon}
                                       displayName={tool.display_name}
                                       className={cn(
-                                        "h-[20px] w-[20px] rounded-[4px] border transition-colors",
+                                        "h-[18px] w-[18px] rounded-[4px] border transition-colors",
                                         isActive ? "border-accent/30 bg-accent/10" : "group-hover:border-border"
                                       )}
                                     />
@@ -477,7 +477,7 @@ export function Sidebar() {
                                     <span className="ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end group-hover:hidden">
                                       {skillCount > 0 && (
                                         <span className={cn(
-                                          "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                          "min-w-[18px] rounded-full px-1.5 text-center text-[11px] font-medium leading-[18px] tabular-nums",
                                           isActive ? "bg-accent-bg text-accent-light" : "bg-surface-hover text-muted"
                                         )}>
                                           {skillCount}
@@ -521,12 +521,12 @@ export function Sidebar() {
                     <button
                       type="button"
                       onClick={() => setProjectsOpen((v) => !v)}
-                      className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none"
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
                     >
                       {projectsOpen
-                        ? <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
-                        : <ChevronRight className="h-3 w-3 shrink-0 text-faint" />}
-                      <span className="truncate text-[12px] font-semibold tracking-[0.01em] text-muted whitespace-nowrap">
+                        ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" />
+                        : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" />}
+                      <span className="truncate text-[14px] leading-5 font-semibold tracking-[0.01em] text-secondary whitespace-nowrap">
                         {t("sidebar.projects")}
                       </span>
                     </button>
@@ -545,7 +545,7 @@ export function Sidebar() {
                             onClick={() => navigate(`/global-workspace/${agent.key}`)}
                             title={agent.displayName}
                             className={cn(
-                              "group flex w-full items-center gap-2 rounded-md px-2.5 py-[7px] text-left text-[14px] leading-5 transition-colors outline-none",
+                              "group flex w-full items-center gap-2 rounded-md pl-4 pr-2.5 py-[6px] text-left text-[13px] leading-[18px] transition-colors outline-none",
                               isActive
                                 ? "bg-surface-active font-medium text-primary"
                                 : "text-tertiary hover:bg-surface-hover hover:text-secondary"
@@ -555,7 +555,7 @@ export function Sidebar() {
                               agentKey={agent.key}
                               displayName={label}
                               className={cn(
-                                "h-[20px] w-[20px] rounded-[4px] border transition-colors",
+                                "h-[18px] w-[18px] rounded-[4px] border transition-colors",
                                 isActive ? "border-accent/30 bg-accent/10" : "group-hover:border-border"
                               )}
                             />
@@ -563,7 +563,7 @@ export function Sidebar() {
                             <span className="ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end">
                               <span
                                 className={cn(
-                                  "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                  "min-w-[18px] rounded-full px-1.5 text-center text-[11px] font-medium leading-[18px] tabular-nums",
                                   isActive
                                     ? "bg-accent-bg text-accent-light"
                                     : count > 0
@@ -589,12 +589,12 @@ export function Sidebar() {
                 <button
                   type="button"
                   onClick={() => setPresetsOpen((v) => !v)}
-                  className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none"
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
                 >
                   {presetsOpen
-                    ? <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
-                    : <ChevronRight className="h-3 w-3 shrink-0 text-faint" />}
-                  <span className="truncate text-[12px] font-semibold tracking-[0.01em] text-muted whitespace-nowrap">
+                    ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" />
+                    : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" />}
+                  <span className="truncate text-[14px] leading-5 font-semibold tracking-[0.01em] text-secondary whitespace-nowrap">
                     {t("sidebar.presets")}
                   </span>
                 </button>
@@ -621,13 +621,13 @@ export function Sidebar() {
                             onClick={() => handleSwitchPreset(preset.id)}
                             title={preset.description || undefined}
                             className={cn(
-                              "flex min-w-0 flex-1 items-center gap-2 px-2.5 py-[7px] text-left text-[14px] leading-5 outline-none",
+                              "flex min-w-0 flex-1 items-center gap-2 pl-4 pr-2.5 py-[6px] text-left text-[13px] leading-[18px] outline-none",
                               isActive ? "font-medium text-primary" : "text-tertiary group-hover:text-secondary"
                             )}
                           >
                             <span
                               className={cn(
-                                "flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-[4px] border",
+                                "flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[4px] border",
                                 isActive
                                   ? `${presetIcon.activeClass} ${presetIcon.colorClass}`
                                   : "border-border bg-surface text-muted group-hover:border-border group-hover:text-tertiary"
@@ -645,7 +645,7 @@ export function Sidebar() {
                               {skillCount > 0 && (
                                 <span
                                   className={cn(
-                                    "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                    "min-w-[18px] rounded-full px-1.5 text-center text-[11px] font-medium leading-[18px] tabular-nums",
                                     isActive
                                       ? "bg-accent-bg text-accent-light"
                                       : "bg-surface-hover text-muted"
@@ -693,7 +693,7 @@ export function Sidebar() {
                     disabled={!remoteDirectEnabled}
                     title={!remoteDirectEnabled ? t("remotePreset.directRequired") : undefined}
                     onClick={() => setShowCreate(true)}
-                    className="flex items-center gap-2 px-2.5 py-[7px] mt-1 rounded-md text-[14px] leading-5 text-muted hover:text-secondary hover:bg-surface-hover transition-colors w-full outline-none disabled:opacity-45 disabled:cursor-not-allowed"
+                    className="flex items-center gap-2 pl-4 pr-2.5 py-[6px] mt-1 rounded-md text-[13px] leading-[18px] text-muted hover:text-secondary hover:bg-surface-hover transition-colors w-full outline-none disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     {t("sidebar.newPreset")}
@@ -712,12 +712,12 @@ export function Sidebar() {
           <div className="mb-1.5 px-2.5 flex items-center gap-1">
             <button
               onClick={() => setProjectsOpen((v) => !v)}
-              className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none"
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
             >
               {projectsOpen
-                ? <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
-                : <ChevronRight className="h-3 w-3 shrink-0 text-faint" />}
-              <span className="truncate text-[12px] font-semibold tracking-[0.01em] text-muted whitespace-nowrap">
+                ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" />
+                : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" />}
+              <span className="truncate text-[14px] leading-5 font-semibold tracking-[0.01em] text-secondary whitespace-nowrap">
                 {t("sidebar.projects")}
               </span>
             </button>
@@ -749,13 +749,13 @@ export function Sidebar() {
                                 <button
                                   onClick={() => navigate(`/project/${project.id}`)}
                                   className={cn(
-                                    "flex min-w-0 flex-1 items-center gap-2 px-2.5 py-[7px] text-left text-[14px] leading-5 outline-none",
+                                    "flex min-w-0 flex-1 items-center gap-2 pl-4 pr-2.5 py-[6px] text-left text-[13px] leading-[18px] outline-none",
                                     isActive ? "font-medium text-primary" : "text-tertiary group-hover:text-secondary"
                                   )}
                                 >
                                   <span
                                     className={cn(
-                                      "flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-[4px] border",
+                                      "flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[4px] border",
                                       isActive
                                         ? project.workspace_type === "linked"
                                           ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
@@ -778,7 +778,7 @@ export function Sidebar() {
                                     {project.skill_count > 0 && (
                                       <span
                                         className={cn(
-                                          "min-w-[24px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                          "min-w-[24px] rounded-full px-1.5 text-center text-[11px] font-medium leading-[18px] tabular-nums",
                                           isActive
                                             ? "bg-accent-bg text-accent-light"
                                             : "bg-surface-hover text-muted"
@@ -823,7 +823,7 @@ export function Sidebar() {
               </DragDropContext>
               <button
                 onClick={() => setShowAddProject(true)}
-                className="flex items-center gap-2 px-2.5 py-[7px] mt-1 rounded-md text-[14px] leading-5 text-muted hover:text-secondary hover:bg-surface-hover transition-colors w-full outline-none"
+                className="flex items-center gap-2 pl-4 pr-2.5 py-[6px] mt-1 rounded-md text-[13px] leading-[18px] text-muted hover:text-secondary hover:bg-surface-hover transition-colors w-full outline-none"
               >
                 <Plus className="w-3.5 h-3.5" />
                 {t("sidebar.addProject")}
@@ -838,12 +838,12 @@ export function Sidebar() {
           <div className="mb-1.5 px-2.5 flex items-center gap-1">
             <button
               onClick={() => setPresetsOpen((v) => !v)}
-              className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none"
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
             >
               {presetsOpen
-                ? <ChevronDown className="h-3 w-3 shrink-0 text-faint" />
-                : <ChevronRight className="h-3 w-3 shrink-0 text-faint" />}
-              <span className="truncate text-[12px] font-semibold tracking-[0.01em] text-muted whitespace-nowrap">
+                ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" />
+                : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" />}
+              <span className="truncate text-[14px] leading-5 font-semibold tracking-[0.01em] text-secondary whitespace-nowrap">
                 {t("sidebar.presets")}
               </span>
             </button>
@@ -877,13 +877,13 @@ export function Sidebar() {
                                   onClick={() => handleSwitchPreset(preset.id)}
                                   title={preset.description || undefined}
                                   className={cn(
-                                    "flex min-w-0 flex-1 items-center gap-2 px-2.5 py-[7px] text-left text-[14px] leading-5 outline-none",
+                                    "flex min-w-0 flex-1 items-center gap-2 pl-4 pr-2.5 py-[6px] text-left text-[13px] leading-[18px] outline-none",
                                     isActive ? "font-medium text-primary" : "text-tertiary group-hover:text-secondary"
                                   )}
                                 >
                                   <span
                                     className={cn(
-                                      "flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-[4px] border",
+                                      "flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[4px] border",
                                       isActive
                                         ? `${presetIcon.activeClass} ${presetIcon.colorClass}`
                                         : "border-border bg-surface text-muted group-hover:border-border group-hover:text-tertiary"
@@ -896,7 +896,7 @@ export function Sidebar() {
                                     {preset.skill_count > 0 && (
                                       <span
                                         className={cn(
-                                          "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                          "min-w-[18px] rounded-full px-1.5 text-center text-[11px] font-medium leading-[18px] tabular-nums",
                                           isActive
                                             ? "bg-accent-bg text-accent-light"
                                             : "bg-surface-hover text-muted"
@@ -944,7 +944,7 @@ export function Sidebar() {
               </DragDropContext>
               <button
                 onClick={() => setShowCreate(true)}
-                className="flex items-center gap-2 px-2.5 py-[7px] mt-1 rounded-md text-[14px] leading-5 text-muted hover:text-secondary hover:bg-surface-hover transition-colors w-full outline-none"
+                className="flex items-center gap-2 pl-4 pr-2.5 py-[6px] mt-1 rounded-md text-[13px] leading-[18px] text-muted hover:text-secondary hover:bg-surface-hover transition-colors w-full outline-none"
               >
                 <Plus className="w-3.5 h-3.5" />
                 {t("sidebar.newPreset")}

@@ -159,6 +159,15 @@ export function RemoteAgentWorkspace({
     [selectedAgent]
   );
 
+  const isSelectedHermesInstance = selectedAgent
+    ? isHermesInstanceAgent(selectedAgent)
+    : false;
+  const hermesSharedSkillSet = useMemo(() => {
+    if (!isSelectedHermesInstance) return new Set<string>();
+    const sharedAgent = mergedAgents.find((a) => isHermesSharedAgent(a));
+    return new Set(sharedAgent?.deployedSkills ?? []);
+  }, [isSelectedHermesInstance, mergedAgents]);
+
   const librarySkills = useMemo(() => device.library?.skills ?? [], [device.library]);
   const descriptions = useMemo(
     () => device.skill_descriptions ?? {},
@@ -1260,6 +1269,7 @@ export function RemoteAgentWorkspace({
         >
           {filteredSkills.map((skill) => {
             const isAssigned = skill.assigned;
+            const isSharedGlobally = hermesSharedSkillSet.has(skill.name);
             const desc = descriptions[skill.name] ?? "";
             const isBusy = busySkill === skill.name;
             const isLocalOnly = !skill.inLibrary;
@@ -1282,7 +1292,9 @@ export function RemoteAgentWorkspace({
                         "h-2 w-2 shrink-0 rounded-full",
                         isAssigned
                           ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
-                          : "bg-surface-active"
+                          : isSharedGlobally
+                            ? "bg-sky-500/80"
+                            : "bg-surface-active"
                       )}
                     />
                     <span className="truncate text-[14px] font-semibold text-primary">
@@ -1305,16 +1317,27 @@ export function RemoteAgentWorkspace({
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2.5">
-                    <span
-                      className={cn(
-                        "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                        isAssigned
-                          ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                          : "bg-surface-hover text-muted"
-                      )}
-                    >
-                      {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
-                    </span>
+                    {isSharedGlobally && (
+                      <span
+                        data-testid={`remote-agent-shared-badge-${skill.name}`}
+                        title={t("devices.sharedGloballyHint")}
+                        className="rounded-full bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                      >
+                        {t("devices.sharedGlobally")}
+                      </span>
+                    )}
+                    {(isAssigned || !isSharedGlobally) && (
+                      <span
+                        className={cn(
+                          "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                          isAssigned
+                            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                            : "bg-surface-hover text-muted"
+                        )}
+                      >
+                        {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
+                      </span>
+                    )}
                     <ToggleSwitch
                       checked={isAssigned}
                       loading={isBusy}
@@ -1351,7 +1374,9 @@ export function RemoteAgentWorkspace({
                       "h-2 w-2 shrink-0 rounded-full",
                       isAssigned
                         ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
-                        : "bg-surface-active"
+                        : isSharedGlobally
+                          ? "bg-sky-500/80"
+                          : "bg-surface-active"
                     )}
                   />
                   <h3
@@ -1379,16 +1404,29 @@ export function RemoteAgentWorkspace({
                 )}
 
                 <div className="mt-auto flex items-center justify-between gap-2 border-t border-border-faint px-3.5 py-2.5">
-                  <span
-                    className={cn(
-                      "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                      isAssigned
-                        ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                        : "bg-surface-hover text-muted"
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isSharedGlobally && (
+                      <span
+                        data-testid={`remote-agent-shared-badge-${skill.name}`}
+                        title={t("devices.sharedGloballyHint")}
+                        className="rounded-full bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                      >
+                        {t("devices.sharedGlobally")}
+                      </span>
                     )}
-                  >
-                    {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
-                  </span>
+                    {(isAssigned || !isSharedGlobally) && (
+                      <span
+                        className={cn(
+                          "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                          isAssigned
+                            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                            : "bg-surface-hover text-muted"
+                        )}
+                      >
+                        {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
+                      </span>
+                    )}
+                  </div>
                   <ToggleSwitch
                     checked={isAssigned}
                     loading={isBusy}
