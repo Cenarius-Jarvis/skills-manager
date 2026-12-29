@@ -320,6 +320,27 @@
       "settingsSubtitle": "Currently viewing remote device {{device}}. Local machine agent settings remain below.",
       "localMachineTag": "This machine"
     },
+    "companionSuites": {
+      "title": "Companion CLI & Skill Sync-Upgrade",
+      "subtitle": "Upgrade paired CLI tools and central library skills together without overwriting agent symlinks.",
+      "updatesAvailable": "{{count}} update(s)",
+      "checkAll": "Check all",
+      "check": "Check",
+      "checkDone": "Companion suite check finished",
+      "syncUpgrade": "Sync upgrade",
+      "resync": "Resync",
+      "upgrading": "Upgrading…",
+      "skillCount": "{{count}} skill(s)",
+      "installed": "Installed",
+      "notInstalled": "Not installed",
+      "statusUpdateAvailable": "Update available",
+      "statusUpToDate": "Up to date",
+      "statusError": "Check failed",
+      "statusUnchecked": "Not checked",
+      "directRequired": "Configure a direct connection to sync-upgrade companion suites on this device.",
+      "upgradeSuccessToast": "Upgraded {{suite}} ({{cli}}, {{updated}} updated / {{added}} added)",
+      "upgradeSummaryLine": "{{suite}} synced: CLI {{cli}} · {{updated}} updated, {{added}} added, {{unchanged}} unchanged"
+    },
     "transport": {
       "ssh_tunnel": "SSH Tunnel",
       "https_direct": "HTTPS Direct",

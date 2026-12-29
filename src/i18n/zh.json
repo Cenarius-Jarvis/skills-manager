@@ -320,6 +320,27 @@
       "settingsSubtitle": "当前正在查看远程设备 {{device}}，下方为本机 Agent 设置。",
       "localMachineTag": "本机"
     },
+    "companionSuites": {
+      "title": "配套 CLI 与技能同步升级",
+      "subtitle": "同步检查并升级配套命令行工具与中央技能库，保留所有 Agent 目录软链接不被覆盖。",
+      "updatesAvailable": "{{count}} 项可升级",
+      "checkAll": "检查全部更新",
+      "check": "检查",
+      "checkDone": "配套套件更新检查已完成",
+      "syncUpgrade": "同步升级",
+      "resync": "重新同步",
+      "upgrading": "升级中…",
+      "skillCount": "{{count}} 个技能",
+      "installed": "已安装",
+      "notInstalled": "未安装",
+      "statusUpdateAvailable": "可升级",
+      "statusUpToDate": "已是最新",
+      "statusError": "检查失败",
+      "statusUnchecked": "未检查",
+      "directRequired": "请先配置直连通道，再同步升级远程设备的配套 CLI 与技能。",
+      "upgradeSuccessToast": "已完成 {{suite}} 同步升级（{{cli}}，技能更新 {{updated}} / 新增 {{added}}）",
+      "upgradeSummaryLine": "{{suite}} 同步完成：CLI {{cli}} · 技能更新 {{updated}} 个、新增 {{added}} 个、无变化 {{unchanged}} 个"
+    },
     "transport": {
       "ssh_tunnel": "SSH 隧道直连",
       "https_direct": "HTTPS 直连",

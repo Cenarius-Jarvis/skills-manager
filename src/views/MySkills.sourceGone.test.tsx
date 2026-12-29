@@ -37,6 +37,7 @@ vi.mock("../lib/tauri", () => ({
   getNewRepoSkills: vi.fn().mockResolvedValue([]),
   getAllTags: vi.fn(async () => []),
   libraryLayersGet: vi.fn(async () => ({ layers: [], assignments: [] })),
+  companionSuitesList: vi.fn(async () => []),
   gitBackupPendingConflicts: vi.fn(async () => []),
   getSettings: vi.fn(async () => null),
   gitBackupStatus: vi.fn(async () => null),

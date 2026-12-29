@@ -3,6 +3,7 @@ pub mod audit_log;
 pub mod auto_backup;
 pub mod central_repo;
 pub mod cli_bridge;
+pub mod companion_suites;
 pub mod content_hash;
 pub mod crypto;
 pub mod device_direct;

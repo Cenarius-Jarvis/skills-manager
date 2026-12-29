@@ -36,6 +36,10 @@ import {
 } from "../lib/remoteAgents";
 import { getPresetIconOption } from "../lib/presetIcons";
 import { getErrorMessage } from "../lib/error";
+import {
+  delayedExitClassName,
+  useDelayedFilterExit,
+} from "../hooks/useDelayedFilterExit";
 import { cn } from "../utils";
 import { AgentIcon } from "./AgentIcon";
 import { RemoteHarnessManager } from "./RemoteHarnessManager";
@@ -90,6 +94,15 @@ export function RemoteAgentWorkspace({
   const [busyBundledSkill, setBusyBundledSkill] = useState<string | null>(null);
   const [busyPresetId, setBusyPresetId] = useState<string | null>(null);
   const [harnessModalOpen, setHarnessModalOpen] = useState(false);
+
+  const mySkillExit = useDelayedFilterExit(
+    filterTab !== "all",
+    `${device.id}:${agentKey ?? ""}:${activeTrack}:${filterTab}`
+  );
+  const bundledSkillExit = useDelayedFilterExit(
+    bundledStatusFilter !== "all",
+    `${device.id}:${agentKey ?? ""}:${activeTrack}:${bundledStatusFilter}:${bundledCategory}`
+  );
 
   useEffect(() => {
     setActiveTrack("my");
@@ -191,15 +204,18 @@ export function RemoteAgentWorkspace({
   const filteredSkills = useMemo(() => {
     const q = search.trim().toLowerCase();
     return mySkillItems.filter((skill) => {
-      if (filterTab === "assigned" && !skill.assigned) return false;
-      if (filterTab === "unassigned" && skill.assigned) return false;
+      const matchesFilter =
+        filterTab === "all" ||
+        (filterTab === "assigned" && skill.assigned) ||
+        (filterTab === "unassigned" && !skill.assigned);
+      if (!matchesFilter && !mySkillExit.isHeldVisible(skill.name)) return false;
       if (!q) return true;
       const desc = descriptions[skill.name] ?? "";
       return (
         skill.name.toLowerCase().includes(q) || desc.toLowerCase().includes(q)
       );
     });
-  }, [mySkillItems, filterTab, search, descriptions]);
+  }, [mySkillItems, filterTab, search, descriptions, mySkillExit]);
 
   const bundledSkills = useMemo(() => {
     if (!selectedAgent || !isHermesInstanceAgent(selectedAgent)) return [];
@@ -232,8 +248,13 @@ export function RemoteAgentWorkspace({
   const filteredBundledSkills = useMemo(() => {
     const q = bundledSearch.trim().toLowerCase();
     return bundledSkills.filter((skill) => {
-      if (bundledStatusFilter === "enabled" && !skill.enabled) return false;
-      if (bundledStatusFilter === "disabled" && skill.enabled) return false;
+      const matchesStatus =
+        bundledStatusFilter === "all" ||
+        (bundledStatusFilter === "enabled" && skill.enabled) ||
+        (bundledStatusFilter === "disabled" && !skill.enabled);
+      if (!matchesStatus && !bundledSkillExit.isHeldVisible(skill.name)) {
+        return false;
+      }
       if (bundledCategory !== "all" && skill.category.trim() !== bundledCategory) {
         return false;
       }
@@ -244,7 +265,13 @@ export function RemoteAgentWorkspace({
         (skill.description ?? "").toLowerCase().includes(q)
       );
     });
-  }, [bundledSkills, bundledStatusFilter, bundledCategory, bundledSearch]);
+  }, [
+    bundledSkills,
+    bundledStatusFilter,
+    bundledCategory,
+    bundledSearch,
+    bundledSkillExit,
+  ]);
 
   const handleToggleSkill = async (skillName: string, assign: boolean) => {
     if (!selectedAgent) return;
@@ -258,6 +285,10 @@ export function RemoteAgentWorkspace({
         agentKey: selectedAgent.key,
       });
       if (isDirect) {
+        const willLeaveFilter =
+          (filterTab === "assigned" && !assign) ||
+          (filterTab === "unassigned" && assign);
+        mySkillExit.markToggled(skillName, willLeaveFilter);
         const updatedPage = await api.devicesGetPage();
         onPageUpdated(updatedPage);
         toast.success(
@@ -295,6 +326,10 @@ export function RemoteAgentWorkspace({
         skill.name,
         nextEnabled
       );
+      const willLeaveFilter =
+        (bundledStatusFilter === "enabled" && !nextEnabled) ||
+        (bundledStatusFilter === "disabled" && nextEnabled);
+      bundledSkillExit.markToggled(skill.name, willLeaveFilter);
       const updatedPage = await api.devicesGetPage();
       onPageUpdated(updatedPage);
       toast.success(
@@ -1039,6 +1074,7 @@ export function RemoteAgentWorkspace({
           >
             {filteredBundledSkills.map((skill) => {
               const isBusy = busyBundledSkill === skill.name;
+              const exitPhase = bundledSkillExit.getPhase(skill.name);
               const toggleDisabled =
                 !isDirect ||
                 skill.essential ||
@@ -1052,7 +1088,11 @@ export function RemoteAgentWorkspace({
                   <div
                     key={skill.name}
                     data-testid={`remote-bundled-row-${skill.name}`}
-                    className="app-panel flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:border-border hover:bg-surface-hover"
+                    data-exit-phase={exitPhase ?? undefined}
+                    className={cn(
+                      "app-panel flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:border-border hover:bg-surface-hover",
+                      delayedExitClassName(exitPhase)
+                    )}
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       <span
@@ -1118,7 +1158,11 @@ export function RemoteAgentWorkspace({
                 <div
                   key={skill.name}
                   data-testid={`remote-bundled-card-${skill.name}`}
-                  className="app-panel flex h-full flex-col shadow-card transition-all hover:border-border hover:shadow-card-hover"
+                  data-exit-phase={exitPhase ?? undefined}
+                  className={cn(
+                    "app-panel flex h-full flex-col shadow-card transition-all hover:border-border hover:shadow-card-hover",
+                    delayedExitClassName(exitPhase)
+                  )}
                 >
                   <div className="flex items-center gap-2 px-3.5 pt-3 pb-1.5">
                     <span
@@ -1219,13 +1263,18 @@ export function RemoteAgentWorkspace({
             const desc = descriptions[skill.name] ?? "";
             const isBusy = busySkill === skill.name;
             const isLocalOnly = !skill.inLibrary;
+            const exitPhase = mySkillExit.getPhase(skill.name);
 
             if (viewMode === "list") {
               return (
                 <div
                   key={skill.id}
                   data-testid={`remote-agent-skill-row-${skill.name}`}
-                  className="app-panel flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:border-border hover:bg-surface-hover"
+                  data-exit-phase={exitPhase ?? undefined}
+                  className={cn(
+                    "app-panel flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:border-border hover:bg-surface-hover",
+                    delayedExitClassName(exitPhase)
+                  )}
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
                     <span
@@ -1290,7 +1339,11 @@ export function RemoteAgentWorkspace({
               <div
                 key={skill.id}
                 data-testid={`remote-agent-skill-card-${skill.name}`}
-                className="app-panel flex h-full flex-col shadow-card transition-all hover:border-border hover:shadow-card-hover"
+                data-exit-phase={exitPhase ?? undefined}
+                className={cn(
+                  "app-panel flex h-full flex-col shadow-card transition-all hover:border-border hover:shadow-card-hover",
+                  delayedExitClassName(exitPhase)
+                )}
               >
                 <div className="flex items-center gap-2.5 px-3.5 pt-3 pb-1.5">
                   <span

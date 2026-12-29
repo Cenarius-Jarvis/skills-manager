@@ -2075,6 +2075,21 @@ pub async fn update_skill(
     let _cancel_guard = CancelRegistrationGuard::new(registry.clone(), cancel_key);
 
     tauri::async_runtime::spawn_blocking(move || {
+        let source_type = store
+            .get_skill_by_id(&skill_id)
+            .ok()
+            .flatten()
+            .map(|s| s.source_type);
+        if source_type.as_deref() == Some("well-known") {
+            let outcome = update_well_known_skill_internal(
+                &store,
+                &skill_id,
+                proxy_url.as_deref(),
+                approved_removals.as_deref(),
+            );
+            log_update_outcome(&store, &skill_id, "well-known", outcome.as_ref());
+            return outcome;
+        }
         let outcome =
             update_git_skill_internal(
                 &store,
@@ -2174,6 +2189,31 @@ pub async fn batch_update_skills(
                                 kept_copies.push(skill.name.clone());
                             }
                             refreshed += 1;
+                        }
+                        Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
+                    }
+                }
+                "well-known" => {
+                    let outcome = update_well_known_skill_internal(
+                        &store,
+                        &skill_id,
+                        proxy_url.as_deref(),
+                        None,
+                    );
+                    log_update_outcome(&store, &skill_id, "well-known", outcome.as_ref());
+                    match outcome {
+                        Ok(result) if !result.pending_removals.is_empty() => {
+                            held_back.push(skill.name.clone());
+                        }
+                        Ok(result) => {
+                            if !result.kept_copies.is_empty() {
+                                kept_copies.push(skill.name.clone());
+                            }
+                            if result.content_changed {
+                                refreshed += 1;
+                            } else {
+                                unchanged += 1;
+                            }
                         }
                         Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
                     }
@@ -2423,6 +2463,132 @@ pub fn managed_skill_by_id(
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
     let notes_map = store.get_notes_map().map_err(AppError::db)?;
     Ok(managed_skill_to_dto(store, skill, &targets, &tags_map, &notes_map))
+}
+
+/// Update an installed `well-known` website-sourced skill in place.
+pub fn update_well_known_skill_internal(
+    store: &SkillStore,
+    skill_id: &str,
+    proxy_url: Option<&str>,
+    approved_removals: Option<&str>,
+) -> Result<UpdateSkillResult, AppError> {
+    let skill = store
+        .get_skill_by_id(skill_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found("Skill not found"))?;
+    if skill.source_type != "well-known" {
+        return Err(AppError::invalid_input(
+            "Only well-known skills can be updated through this path",
+        ));
+    }
+    let site_url = skill
+        .source_ref
+        .clone()
+        .filter(|s| well_known::is_site_ref(s))
+        .ok_or_else(|| {
+            AppError::invalid_input("well-known skill is missing a valid site reference")
+        })?;
+
+    let downloaded =
+        well_known::download_site_skill(&site_url, proxy_url).map_err(AppError::network)?;
+    let result = (|| -> Result<UpdateOutcome, AppError> {
+        let new_hash =
+            crate::core::content_hash::hash_directory(&downloaded.skill_dir).map_err(AppError::io)?;
+        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str());
+        let _lock = RepoLock::acquire_foreground("update well-known skill").map_err(AppError::db)?;
+
+        let staged_path = staged_path_for(&skill.central_path)?;
+        let install_result = if content_changed {
+            Some(
+                installer::install_skill_dir_to_destination(
+                    &downloaded.skill_dir,
+                    &skill.name,
+                    &staged_path,
+                )
+                .inspect_err(|_| {
+                    let _ = remove_path_if_exists(&staged_path);
+                })
+                .map_err(AppError::io)?,
+            )
+        } else {
+            None
+        };
+        let staged_guard = StagedPathGuard::new(&staged_path, install_result.is_some());
+        let pending = match &install_result {
+            Some(_) => pending_removals_for(&skill, &staged_path)?,
+            None => Vec::new(),
+        };
+        let revision_key = downloaded.revision.as_deref().unwrap_or(&new_hash);
+        let approval = removal_approval_token(revision_key, &pending);
+        if !pending.is_empty() && approved_removals != Some(approval.as_str()) {
+            return Ok(UpdateOutcome::Held { pending, approval });
+        }
+
+        let unedited = unedited_copies(store, &skill)?;
+        if let Some(install_result) = install_result {
+            swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
+            staged_guard.release();
+            store
+                .update_skill_after_reinstall(
+                    &skill.id,
+                    &skill.name,
+                    install_result.description.as_deref(),
+                    "well-known",
+                    Some(&site_url),
+                    Some(&downloaded.resolved_url),
+                    None,
+                    None,
+                    downloaded.revision.as_deref(),
+                    downloaded.revision.as_deref(),
+                    Some(&install_result.content_hash),
+                    "up_to_date",
+                )
+                .map_err(AppError::db)?;
+        } else {
+            store
+                .update_skill_check_state(
+                    &skill.id,
+                    downloaded.revision.as_deref(),
+                    "up_to_date",
+                    None,
+                )
+                .map_err(AppError::db)?;
+        }
+        let kept_copies = resync_copy_targets(store, &skill.id, &unedited)?;
+        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        Ok(UpdateOutcome::Applied {
+            content_changed,
+            kept_copies,
+        })
+    })();
+    well_known::cleanup_temp(&downloaded.temp_dir);
+
+    match result {
+        Ok(outcome) => {
+            let (content_changed, pending_removals, removal_approval, kept_copies) = match outcome {
+                UpdateOutcome::Applied {
+                    content_changed,
+                    kept_copies,
+                } => (content_changed, Vec::new(), None, kept_copies),
+                UpdateOutcome::SourceGone => (false, Vec::new(), None, Vec::new()),
+                UpdateOutcome::Held { pending, approval } => {
+                    (false, pending, Some(approval), Vec::new())
+                }
+            };
+            let skill = managed_skill_by_id(store, skill_id)?;
+            Ok(UpdateSkillResult {
+                skill,
+                content_changed,
+                pending_removals,
+                removal_approval,
+                kept_copies,
+            })
+        }
+        Err(e) => {
+            let _ = store.update_skill_check_state(skill_id, None, "error", Some(&e.message));
+            Err(e)
+        }
+    }
 }
 
 /// Update an installed git-sourced skill.

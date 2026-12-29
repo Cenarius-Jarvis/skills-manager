@@ -26,6 +26,10 @@ import {
 } from "../lib/remoteAgents";
 import { getPresetIconOption } from "../lib/presetIcons";
 import { getErrorMessage } from "../lib/error";
+import {
+  delayedExitClassName,
+  useDelayedFilterExit,
+} from "../hooks/useDelayedFilterExit";
 import { cn } from "../utils";
 import { AgentIcon } from "./AgentIcon";
 import { ToggleSwitch } from "./ToggleSwitch";
@@ -49,6 +53,11 @@ export function RemotePresetView({
   const [deployModalOpen, setDeployModalOpen] = useState(false);
   const [selectedAgents, setSelectedAgents] = useState<Set<string>>(new Set());
   const [batchBusy, setBatchBusy] = useState<"deploy" | "undeploy" | null>(null);
+
+  const skillExit = useDelayedFilterExit(
+    filterMode !== "all",
+    `${device.id}:${presetId}:${filterMode}`
+  );
 
   const preset: RemotePresetInfo | undefined = useMemo(
     () => (device.presets ?? []).find((p) => p.id === presetId),
@@ -94,13 +103,16 @@ export function RemotePresetView({
     const q = search.trim().toLowerCase();
     return librarySkills.filter((skill) => {
       const included = presetSkillSet.has(skill.name);
-      if (filterMode === "enabled" && !included) return false;
-      if (filterMode === "available" && included) return false;
+      const matchesFilter =
+        filterMode === "all" ||
+        (filterMode === "enabled" && included) ||
+        (filterMode === "available" && !included);
+      if (!matchesFilter && !skillExit.isHeldVisible(skill.name)) return false;
       if (!q) return true;
       const desc = descriptions[skill.name] ?? "";
       return skill.name.toLowerCase().includes(q) || desc.toLowerCase().includes(q);
     });
-  }, [librarySkills, presetSkillSet, filterMode, search, descriptions]);
+  }, [librarySkills, presetSkillSet, filterMode, search, descriptions, skillExit]);
 
   if (!preset) {
     return <Navigate to="/my-skills" replace />;
@@ -136,6 +148,10 @@ export function RemotePresetView({
         skill_name: skillName,
         included,
       });
+      const willLeaveFilter =
+        (filterMode === "enabled" && !included) ||
+        (filterMode === "available" && included);
+      skillExit.markToggled(skillName, willLeaveFilter);
       onPageUpdated(res.page);
       toast.success(
         included ? t("mySkills.enabledInPreset") : t("mySkills.disabledInPreset")
@@ -355,13 +371,18 @@ export function RemotePresetView({
             const desc = descriptions[skill.name] ?? "";
             const deployedAgents = deployedAgentsBySkill.get(skill.name) ?? [];
             const isBusy = busySkill === skill.name;
+            const exitPhase = skillExit.getPhase(skill.name);
 
             if (viewMode === "list") {
               return (
                 <div
                   key={skill.id}
                   data-testid={`remote-preset-skill-${skill.name}`}
-                  className="app-panel flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:border-border hover:bg-surface-hover"
+                  data-exit-phase={exitPhase ?? undefined}
+                  className={cn(
+                    "app-panel flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:border-border hover:bg-surface-hover",
+                    delayedExitClassName(exitPhase)
+                  )}
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
                     <span
@@ -416,7 +437,11 @@ export function RemotePresetView({
               <div
                 key={skill.id}
                 data-testid={`remote-preset-skill-${skill.name}`}
-                className="app-panel flex h-full flex-col shadow-card transition-all hover:border-border hover:shadow-card-hover"
+                data-exit-phase={exitPhase ?? undefined}
+                className={cn(
+                  "app-panel flex h-full flex-col shadow-card transition-all hover:border-border hover:shadow-card-hover",
+                  delayedExitClassName(exitPhase)
+                )}
               >
                 <div className="flex items-center gap-2.5 px-3.5 pt-3 pb-1.5">
                   <span

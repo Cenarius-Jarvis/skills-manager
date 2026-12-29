@@ -47,6 +47,7 @@ import { TagRenameDialog } from "../components/TagRenameDialog";
 import { SkillDetailPanel } from "../components/SkillDetailPanel";
 import { MultiSelectToolbar } from "../components/MultiSelectToolbar";
 import { AgentControlSetupCard } from "../components/AgentControlSetupCard";
+import { CompanionSuitesPanel } from "../components/CompanionSuitesPanel";
 import { NewRepoSkillsNotice } from "../components/NewRepoSkillsNotice";
 import { BatchTagDialog } from "../components/BatchTagDialog";
 import { BatchSyncAgentDialog } from "../components/BatchSyncAgentDialog";
@@ -227,6 +228,7 @@ export function MySkills({ preset: viewedPreset = null }: { preset?: Preset | nu
   const [layerMoveSkill, setLayerMoveSkill] = useState<ManagedSkill | null>(null);
   const [layerManageOpen, setLayerManageOpen] = useState(false);
   const [layerSuggestDismissed, setLayerSuggestDismissed] = useState(false);
+  const [localCompanionSuites, setLocalCompanionSuites] = useState<api.CompanionSuiteStatus[]>([]);
   const { view: deviceView, devicesPage, refreshDevices, refreshDevice, devicesLoading, devicesError } = useOptionalDeviceView();
   const remoteDevice =
     deviceView !== "local"
@@ -269,6 +271,25 @@ export function MySkills({ preset: viewedPreset = null }: { preset?: Preset | nu
       .then((res) => setLayersOverview(res && Array.isArray(res.layers) ? res : null))
       .catch(() => setLayersOverview(null));
   }, [skills]);
+
+  useEffect(() => {
+    if (viewedPreset || remoteDevice) {
+      return;
+    }
+    let cancelled = false;
+    api.companionSuitesList()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res)) {
+          setLocalCompanionSuites(res);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLocalCompanionSuites([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [skills, viewedPreset, remoteDevice]);
 
   const layerBySkillId = useMemo(() => {
     const map = new Map<string, string | null>();
@@ -1336,6 +1357,12 @@ export function MySkills({ preset: viewedPreset = null }: { preset?: Preset | nu
         <>
           <AgentControlSetupCard />
           <NewRepoSkillsNotice library={skills} />
+          <CompanionSuitesPanel
+            mode="local"
+            suites={localCompanionSuites}
+            onSuitesUpdated={setLocalCompanionSuites}
+            onLocalUpgraded={refreshManagedSkills}
+          />
         </>
       )}
 

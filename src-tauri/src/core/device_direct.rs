@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 
 use super::audit_log::AuditDraft;
 use super::central_repo;
+use super::companion_suites::{
+    self, CompanionSuiteOp, CompanionSuiteStatus, CompanionSuiteUpgradeResult,
+};
 use super::device_envelope::{self, MessageKind};
 use super::device_executor;
 use super::device_identity;
@@ -58,12 +61,14 @@ const SKILL_DESCRIPTIONS_PREFIX: &str = "device.skill_descriptions.";
 const PRESETS_PREFIX: &str = "device.presets.";
 const HERMES_BUNDLED_PREFIX: &str = "device.hermes_bundled.";
 const AVAILABLE_TOOLS_PREFIX: &str = "device.available_tools.";
+const COMPANION_SUITES_PREFIX: &str = "device.companion_suites.";
 const HERMES_DISCOVERY_DISABLED_SETTING: &str = "device.hermes_discovery_disabled";
 const DIRECT_STATE_TRUSTED_PREFIX: &str = "device.direct_state_trusted.";
 const DIRECT_REQUEST_PREFIX: &str = "device.direct-request.v1.";
 
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 const HTTP_COMMAND_TIMEOUT_SECS: u64 = 120;
+const HTTP_COMPANION_TIMEOUT_SECS: u64 = 300;
 
 fn default_remote_port() -> u16 {
     DEFAULT_DIRECT_PORT
@@ -335,6 +340,25 @@ pub struct DirectAgentAuthResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCompanionSuiteCommandPayload {
+    pub schema: u32,
+    pub target_device: String,
+    pub issued_by: String,
+    pub op: CompanionSuiteOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectCompanionSuiteResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub suites: Vec<CompanionSuiteStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_result: Option<CompanionSuiteUpgradeResult>,
+    pub state_snapshot: DirectStateSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectStateSnapshot {
     pub schema: u32,
     pub device_id: String,
@@ -354,6 +378,8 @@ pub struct DirectStateSnapshot {
     pub hermes_bundled: HashMap<String, Vec<HermesBundledSkillInfo>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_tools: Vec<RemoteToolOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_suites: Vec<CompanionSuiteStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +419,11 @@ fn hermes_bundled_key(device_id: &str) -> Result<String> {
 fn available_tools_key(device_id: &str) -> Result<String> {
     devices::validate_device_id(device_id)?;
     Ok(format!("{AVAILABLE_TOOLS_PREFIX}{device_id}"))
+}
+
+fn companion_suites_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{COMPANION_SUITES_PREFIX}{device_id}"))
 }
 
 fn direct_trusted_key(device_id: &str) -> Result<String> {
@@ -624,6 +655,20 @@ pub fn get_available_tools(
         return Ok(Vec::new());
     }
     serde_json::from_str(&raw).context("saved available remote tools list is invalid JSON")
+}
+
+pub fn get_companion_suites(
+    store: &SkillStore,
+    device_id: &str,
+) -> Result<Vec<CompanionSuiteStatus>> {
+    let key = companion_suites_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).context("saved companion suites list is invalid JSON")
 }
 
 // ── Remote-side state collection & HTTP daemon ──
@@ -1686,6 +1731,7 @@ pub fn collect_direct_state_snapshot_with_hermes(
     }
 
     let available_tools = collect_available_tools(store, hermes_discovery_home, &authorized)?;
+    let companion_suites = companion_suites::inspect_companion_suites(store).unwrap_or_default();
 
     Ok(DirectStateSnapshot {
         schema: DIRECT_PROTOCOL_VERSION,
@@ -1701,6 +1747,7 @@ pub fn collect_direct_state_snapshot_with_hermes(
         presets,
         hermes_bundled,
         available_tools,
+        companion_suites,
     })
 }
 
@@ -2661,6 +2708,92 @@ fn handle_daemon_connection(
             };
             write_json_response(&mut stream, 200, &resp);
         }
+        ("POST", "/v1/companion-suites") => {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(HTTP_COMPANION_TIMEOUT_SECS)));
+            let Some(payload) = verify_signed_control_request::<SignedCompanionSuiteCommandPayload>(
+                &mut stream,
+                &mut reader,
+                &headers,
+                store,
+                "companion suite command",
+                |p| (p.schema, &p.issued_by, &p.target_device),
+            ) else {
+                return;
+            };
+            match &payload.op {
+                CompanionSuiteOp::Check { suite_id } => {
+                    if let Some(id) = suite_id.as_deref() {
+                        if let Err(err) = companion_suites::validate_suite_id(id) {
+                            write_error_response(&mut stream, 400, format!("{err:#}"));
+                            return;
+                        }
+                    }
+                }
+                CompanionSuiteOp::Upgrade { suite_id } => {
+                    if let Err(err) = companion_suites::validate_suite_id(suite_id) {
+                        write_error_response(&mut stream, 400, format!("{err:#}"));
+                        return;
+                    }
+                }
+            }
+            let proxy_url = store.proxy_url();
+            let (suites, upgrade_result) = match payload.op {
+                CompanionSuiteOp::Check { suite_id } => {
+                    match companion_suites::check_companion_suites(
+                        store,
+                        suite_id.as_deref(),
+                        proxy_url.as_deref(),
+                    ) {
+                        Ok(suites) => (suites, None),
+                        Err(err) => {
+                            write_error_response(&mut stream, 500, format!("{err:#}"));
+                            return;
+                        }
+                    }
+                }
+                CompanionSuiteOp::Upgrade { suite_id } => {
+                    match companion_suites::upgrade_companion_suite(
+                        store,
+                        &suite_id,
+                        proxy_url.as_deref(),
+                    ) {
+                        Ok(result) => {
+                            let suites = companion_suites::inspect_companion_suites(store)
+                                .unwrap_or_else(|_| vec![result.status.clone()]);
+                            (suites, Some(result))
+                        }
+                        Err(err) => {
+                            write_error_response(&mut stream, 500, format!("{err:#}"));
+                            return;
+                        }
+                    }
+                }
+            };
+            let state_snapshot = match collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            ) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    write_error_response(
+                        &mut stream,
+                        500,
+                        format!(
+                            "companion suite action succeeded, but collecting updated state failed: {err:#}"
+                        ),
+                    );
+                    return;
+                }
+            };
+            let resp = DirectCompanionSuiteResponse {
+                ok: true,
+                suites,
+                upgrade_result,
+                state_snapshot,
+            };
+            write_json_response(&mut stream, 200, &resp);
+        }
         _ => write_error_response(&mut stream, 404, "not found"),
     }
 }
@@ -2859,6 +2992,24 @@ fn send_json_post<B: Serialize, T: for<'de> Deserialize<'de>>(
     path: &str,
     payload: &B,
 ) -> Result<T> {
+    send_json_post_with_timeout(
+        tunnels,
+        device_id,
+        config,
+        path,
+        payload,
+        HTTP_COMMAND_TIMEOUT_SECS,
+    )
+}
+
+fn send_json_post_with_timeout<B: Serialize, T: for<'de> Deserialize<'de>>(
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    config: &DirectConnectionConfig,
+    path: &str,
+    payload: &B,
+    timeout_secs: u64,
+) -> Result<T> {
     let max_attempts = if config.mode == DirectTransportMode::SshTunnel {
         2
     } else {
@@ -2869,8 +3020,7 @@ fn send_json_post<B: Serialize, T: for<'de> Deserialize<'de>>(
     for attempt in 0..max_attempts {
         let base = resolve_endpoint_base(tunnels, device_id, config)?;
         let url = format!("{base}{path}");
-        let client =
-            build_http_client(config.insecure_skip_tls_verify, HTTP_COMMAND_TIMEOUT_SECS)?;
+        let client = build_http_client(config.insecure_skip_tls_verify, timeout_secs)?;
         let mut req = client.post(&url).json(payload);
         if let Some(tok) = config.bearer_token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(tok);
@@ -3028,6 +3178,10 @@ pub fn import_direct_snapshot(store: &SkillStore, snapshot: &DirectStateSnapshot
     store.set_setting(
         &available_tools_key(&snapshot.device_id)?,
         &serde_json::to_string(&snapshot.available_tools)?,
+    )?;
+    store.set_setting(
+        &companion_suites_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.companion_suites)?,
     )?;
     Ok(())
 }
@@ -3382,6 +3536,55 @@ pub fn send_direct_agent_auth_toggle(
 
     let response: DirectAgentAuthResponse =
         send_json_post(tunnels, device_id, &config, "/v1/agents", &message)?;
+    if response.state_snapshot.device_id != device_id {
+        bail!(
+            "remote device reported id {:?}, expected {:?}",
+            response.state_snapshot.device_id,
+            device_id
+        );
+    }
+    import_direct_snapshot(store, &response.state_snapshot)?;
+    Ok(response)
+}
+
+pub fn send_direct_companion_suite_op(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    op: CompanionSuiteOp,
+) -> Result<DirectCompanionSuiteResponse> {
+    devices::validate_device_id(device_id)?;
+    match &op {
+        CompanionSuiteOp::Check { suite_id } => {
+            if let Some(id) = suite_id.as_deref() {
+                companion_suites::validate_suite_id(id)?;
+            }
+        }
+        CompanionSuiteOp::Upgrade { suite_id } => {
+            companion_suites::validate_suite_id(suite_id)?;
+        }
+    }
+    let config = get_direct_config(store, device_id)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("direct connection is disabled for {device_id}");
+    }
+    let identity = device_identity::ensure_identity(store)?;
+    let payload = SignedCompanionSuiteCommandPayload {
+        schema: DIRECT_PROTOCOL_VERSION,
+        target_device: device_id.trim().to_string(),
+        issued_by: identity.device_id.clone(),
+        op,
+    };
+    let message = sign_control_message(&identity, &payload)?;
+
+    let response: DirectCompanionSuiteResponse = send_json_post_with_timeout(
+        tunnels,
+        device_id,
+        &config,
+        "/v1/companion-suites",
+        &message,
+        HTTP_COMPANION_TIMEOUT_SECS,
+    )?;
     if response.state_snapshot.device_id != device_id {
         bail!(
             "remote device reported id {:?}, expected {:?}",
@@ -4886,5 +5089,156 @@ skills:\r
         assert_eq!(effective_verification_now(&env, 984), 984);
         assert_eq!(effective_verification_now(&env, 1020), 1020);
         assert_eq!(effective_verification_now(&env, 1315), 1315);
+    }
+
+    #[test]
+    fn direct_companion_suites_reports_detected_suites_and_rejects_unknown_ids() {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let manager_dir = tempfile::tempdir().unwrap();
+        let remote_store = SkillStore::new(&remote_dir.path().join("remote.db")).unwrap();
+        let manager_store = SkillStore::new(&manager_dir.path().join("manager.db")).unwrap();
+
+        let zhihu_dir = remote_dir.path().join("skills").join("zhihu");
+        std::fs::create_dir_all(&zhihu_dir).unwrap();
+        std::fs::write(
+            zhihu_dir.join("SKILL.md"),
+            "---\nname: zhihu\ndescription: Zhihu skill\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            zhihu_dir.join("manifest.json"),
+            r#"{"version":"0.7.1","cli":{"min_version":"0.6.0","update_manifest_url":"https://developer-cdn.zhihu.com/zhihu-cli/releases/stable/manifest.json"}}"#,
+        )
+        .unwrap();
+        remote_store
+            .insert_skill(&SkillRecord {
+                id: "sk-zhihu".into(),
+                name: "zhihu".into(),
+                description: Some("Zhihu skill".into()),
+                source_type: "local".into(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: zhihu_dir.to_string_lossy().to_string(),
+                content_hash: Some("h-zhihu".into()),
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".into(),
+                update_status: "local_only".into(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-remote-cs")
+            .unwrap();
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_NAME, "Remote-CS")
+            .unwrap();
+        manager_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-mgr-cs")
+            .unwrap();
+        let manager_identity = device_identity::ensure_identity(&manager_store).unwrap();
+        let _remote_identity = device_identity::ensure_identity(&remote_store).unwrap();
+        remote_store
+            .with_conn_mut(|conn| {
+                device_pairing::approve_peer(
+                    conn,
+                    &manager_identity.device_id,
+                    &manager_identity.key_id,
+                    &manager_identity.public_key,
+                    &[MessageKind::Command],
+                )
+            })
+            .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let remote_store_srv = SkillStore::new(&remote_dir.path().join("remote.db")).unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            serve_daemon_with_stop_and_options(
+                &remote_store_srv,
+                "127.0.0.1:0",
+                &DaemonOptions::default(),
+                Some(&stop_srv),
+                Some(tx),
+            )
+            .unwrap();
+        });
+        let addr = rx.recv().unwrap();
+
+        let tunnels = SshTunnelManager::new();
+        save_direct_config(
+            &manager_store,
+            &tunnels,
+            "dev-remote-cs",
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: addr.port(),
+                base_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+                bearer_token: None,
+                clear_token: false,
+                insecure_skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+
+        // 1. Snapshot includes detected zhihu companion suite and caches it on manager.
+        let snap = refresh_device_direct(&manager_store, &tunnels, "dev-remote-cs").unwrap();
+        let zhihu_suite = snap
+            .companion_suites
+            .iter()
+            .find(|s| s.id == companion_suites::SUITE_ZHIHU)
+            .expect("zhihu suite should be reported");
+        assert_eq!(zhihu_suite.skill_names, vec!["zhihu".to_string()]);
+        assert_eq!(zhihu_suite.skill_version.as_deref(), Some("0.7.1"));
+        assert!(get_companion_suites(&manager_store, "dev-remote-cs")
+            .unwrap()
+            .iter()
+            .any(|s| s.id == companion_suites::SUITE_ZHIHU));
+
+        // 2. Client-side rejects non-allowlisted suite_id before sending.
+        assert!(send_direct_companion_suite_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-cs",
+            CompanionSuiteOp::Upgrade {
+                suite_id: "evil_cmd".into(),
+            },
+        )
+        .is_err());
+
+        // 3. Daemon also rejects non-allowlisted suite_id on raw signed POST /v1/companion-suites.
+        let cfg = get_direct_config(&manager_store, "dev-remote-cs").unwrap();
+        let bad_payload = SignedCompanionSuiteCommandPayload {
+            schema: DIRECT_PROTOCOL_VERSION,
+            target_device: "dev-remote-cs".into(),
+            issued_by: manager_identity.device_id.clone(),
+            op: CompanionSuiteOp::Upgrade {
+                suite_id: "evil_cmd".into(),
+            },
+        };
+        let bad_msg = sign_control_message(&manager_identity, &bad_payload).unwrap();
+        let err = send_json_post::<_, DirectCompanionSuiteResponse>(
+            &tunnels,
+            "dev-remote-cs",
+            &cfg,
+            "/v1/companion-suites",
+            &bad_msg,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("400"));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        srv_handle.join().unwrap();
     }
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 use tauri::State;
 
 use crate::core::audit_log::AuditDraft;
+use crate::core::companion_suites;
 use crate::core::device_direct;
 use crate::core::device_envelope::MessageKind;
 use crate::core::device_identity;
@@ -54,6 +55,14 @@ pub struct DeviceWithStatus {
     pub hermes_bundled:
         std::collections::HashMap<String, Vec<device_direct::HermesBundledSkillInfo>>,
     pub available_tools: Vec<device_direct::RemoteToolOption>,
+    pub companion_suites: Vec<companion_suites::CompanionSuiteStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteCompanionSuiteActionResult {
+    pub page: DevicesPage,
+    pub suites: Vec<companion_suites::CompanionSuiteStatus>,
+    pub upgrade_result: Option<companion_suites::CompanionSuiteUpgradeResult>,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,6 +148,8 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             device_direct::get_hermes_bundled(store, &row.id).map_err(AppError::db)?;
         let available_tools =
             device_direct::get_available_tools(store, &row.id).map_err(AppError::db)?;
+        let companion_suites =
+            device_direct::get_companion_suites(store, &row.id).map_err(AppError::db)?;
         let name = if row.name == row.id {
             sources.iter().find(|source| source.device_id.as_deref() == Some(row.id.as_str()))
                 .map(|source| source.name.clone()).unwrap_or(row.name)
@@ -160,6 +171,7 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             presets,
             hermes_bundled,
             available_tools,
+            companion_suites,
         });
     }
     let instructions = crate::core::device_receipts::published_requests(store).map_err(AppError::db)?;
@@ -547,6 +559,67 @@ pub async fn devices_set_remote_agent_enabled(
             enabled,
         )
         .map_err(AppError::network)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_companion_suite_action(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    op: companion_suites::CompanionSuiteOp,
+) -> Result<RemoteCompanionSuiteActionResult, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = device_direct::send_direct_companion_suite_op(&store, &tunnels, &device_id, op)
+            .map_err(AppError::network)?;
+        let page = build_page(&store)?;
+        Ok(RemoteCompanionSuiteActionResult {
+            page,
+            suites: resp.suites,
+            upgrade_result: resp.upgrade_result,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn companion_suites_list(
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<Vec<companion_suites::CompanionSuiteStatus>, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        companion_suites::inspect_companion_suites(&store).map_err(AppError::io)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn companion_suites_check(
+    store: State<'_, Arc<SkillStore>>,
+    suite_id: Option<String>,
+) -> Result<Vec<companion_suites::CompanionSuiteStatus>, AppError> {
+    let store = store.inner().clone();
+    let proxy_url = store.proxy_url();
+    tauri::async_runtime::spawn_blocking(move || {
+        companion_suites::check_companion_suites(&store, suite_id.as_deref(), proxy_url.as_deref())
+            .map_err(AppError::network)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn companion_suite_upgrade(
+    store: State<'_, Arc<SkillStore>>,
+    suite_id: String,
+) -> Result<companion_suites::CompanionSuiteUpgradeResult, AppError> {
+    let store = store.inner().clone();
+    let proxy_url = store.proxy_url();
+    tauri::async_runtime::spawn_blocking(move || {
+        companion_suites::upgrade_companion_suite(&store, &suite_id, proxy_url.as_deref())
+            .map_err(AppError::network)
     })
     .await?
 }

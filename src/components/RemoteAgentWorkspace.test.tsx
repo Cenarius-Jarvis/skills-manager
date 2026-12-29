@@ -488,4 +488,82 @@ describe("RemoteAgentWorkspace", () => {
     expect(mocks.devicesGetPage).toHaveBeenCalledOnce();
     expect(onPageUpdated).toHaveBeenCalledWith(updatedPage);
   });
+
+  it("holds toggled bundled skill card in place for 900ms + 250ms fade under enabled filter", async () => {
+    vi.useFakeTimers();
+    try {
+      const updatedDevice: DeviceWithStatus = {
+        ...deviceFixture,
+        hermes_bundled: {
+          hermes: [
+            deviceFixture.hermes_bundled!.hermes[0],
+            { ...deviceFixture.hermes_bundled!.hermes[1], enabled: false },
+            deviceFixture.hermes_bundled!.hermes[2],
+          ],
+        },
+      };
+      const updatedPage = makePage(updatedDevice);
+      mocks.devicesToggleHermesBundledSkill.mockResolvedValue({
+        ok: true,
+        agent_key: "hermes",
+        skill_name: "web-search",
+        enabled: false,
+        state_snapshot: {},
+      });
+      mocks.devicesGetPage.mockResolvedValue(updatedPage);
+
+      let currentDevice = deviceFixture;
+      const rerender = () =>
+        root.render(
+          <MemoryRouter>
+            <RemoteAgentWorkspace
+              device={currentDevice}
+              agentKey="hermes"
+              loading={false}
+              onRefresh={async () => {}}
+              onPageUpdated={(page) => {
+                currentDevice = page.devices[0];
+                rerender();
+              }}
+            />
+          </MemoryRouter>
+        );
+
+      await act(async () => rerender());
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-testid="remote-track-bundled"]')?.click();
+      });
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-testid="remote-bundled-status-enabled"]')?.click();
+      });
+
+      const webSwitch = host.querySelector<HTMLButtonElement>(
+        'button[role="switch"][title="web-search"]'
+      )!;
+      await act(async () => {
+        webSwitch.click();
+      });
+
+      // Immediately after toggling OFF, card remains mounted in pausing phase.
+      const card = host.querySelector('[data-testid="remote-bundled-card-web-search"]');
+      expect(card).not.toBeNull();
+      expect(card?.getAttribute("data-exit-phase")).toBe("pausing");
+
+      await act(async () => {
+        vi.advanceTimersByTime(900);
+      });
+      expect(
+        host
+          .querySelector('[data-testid="remote-bundled-card-web-search"]')
+          ?.getAttribute("data-exit-phase")
+      ).toBe("fading");
+
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(host.querySelector('[data-testid="remote-bundled-card-web-search"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

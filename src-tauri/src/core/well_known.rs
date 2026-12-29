@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub const TEMP_DIR_PREFIX: &str = "skills-manager-well-known-";
 
-const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
 // Bound implicit directories too, not just ZIP records. Canonical bundles use
@@ -265,7 +265,7 @@ fn get_bytes_limited(client: &Client, url: &reqwest::Url, limit: u64) -> Result<
     read_limited(response, limit)
 }
 
-fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
@@ -274,7 +274,7 @@ fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verify_digest(bytes: &[u8], expected: &str) -> Result<()> {
+pub(crate) fn verify_digest(bytes: &[u8], expected: &str) -> Result<()> {
     let Some(expected) = expected.strip_prefix("sha256:") else {
         bail!("Unsupported skills index digest");
     };
@@ -285,7 +285,7 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn extract_zip(bytes: &[u8], destination: &Path) -> Result<()> {
+pub(crate) fn extract_zip(bytes: &[u8], destination: &Path) -> Result<()> {
     extract_zip_with_limits(bytes, destination, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
 }
 
@@ -338,7 +338,7 @@ fn extract_zip_with_limits(bytes: &[u8], destination: &Path, max_bytes: u64, max
     Ok(())
 }
 
-fn safe_relative_path(path: &str) -> Result<&Path> {
+pub(crate) fn safe_relative_path(path: &str) -> Result<&Path> {
     if path.is_empty() || path.len() > MAX_PATH_BYTES || path.contains('\\') || path.contains(':')
         || path.chars().any(|character| character.is_control())
         || path.split('/').count() > MAX_PATH_DEPTH

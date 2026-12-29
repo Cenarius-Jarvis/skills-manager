@@ -25,6 +25,7 @@ import {
 import { cn } from "../utils";
 import { StateBadge } from "../views/Devices";
 import { AgentIcon } from "./AgentIcon";
+import { CompanionSuitesPanel } from "./CompanionSuitesPanel";
 import { RemoteSkillWorkspace } from "./RemoteSkillWorkspace";
 import { ToggleSwitch } from "./ToggleSwitch";
 
@@ -258,6 +259,15 @@ export function RemoteDeviceLibrary({
         onConfigure={() => navigate("/devices")}
         onQueued={onRefresh}
         hideWhenUnbound
+      />
+
+      <CompanionSuitesPanel
+        mode="remote"
+        deviceId={device.id}
+        deviceName={device.name}
+        directEnabled={isDirect}
+        suites={device.companion_suites ?? []}
+        onRemotePageUpdated={setDevicesPage}
       />
 
       {error && (

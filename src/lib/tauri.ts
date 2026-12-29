@@ -1096,6 +1096,46 @@ export interface RemoteToolOption {
   managed_by_hermes_discovery: boolean;
 }
 
+export interface CompanionSuiteStatus {
+  id: string;
+  display_name: string;
+  cli_name: string;
+  cli_installed: boolean;
+  cli_path?: string | null;
+  cli_version?: string | null;
+  latest_cli_version?: string | null;
+  cli_update_available: boolean;
+  skill_names: string[];
+  skill_version?: string | null;
+  latest_skill_version?: string | null;
+  skill_update_available: boolean;
+  source_summary: string;
+  checked_at?: number | null;
+  check_error?: string | null;
+}
+
+export interface CompanionSuiteUpgradeResult {
+  suite_id: string;
+  cli_before?: string | null;
+  cli_after?: string | null;
+  cli_upgraded: boolean;
+  skills_updated: string[];
+  skills_unchanged: string[];
+  skills_added: string[];
+  warnings: string[];
+  status: CompanionSuiteStatus;
+}
+
+export type CompanionSuiteOp =
+  | { op: "check"; suite_id?: string | null }
+  | { op: "upgrade"; suite_id: string };
+
+export interface RemoteCompanionSuiteActionResult {
+  page: DevicesPage;
+  suites: CompanionSuiteStatus[];
+  upgrade_result?: CompanionSuiteUpgradeResult | null;
+}
+
 export interface DirectHermesBundledResponse {
   ok: boolean;
   agent_key: string;
@@ -1126,6 +1166,7 @@ export interface DeviceWithStatus {
   presets?: RemotePresetInfo[];
   hermes_bundled?: Record<string, HermesBundledSkillInfo[]>;
   available_tools?: RemoteToolOption[];
+  companion_suites?: CompanionSuiteStatus[];
 }
 
 export interface DeviceChannelStatus {
@@ -1202,6 +1243,28 @@ export const devicesSetRemoteAgentEnabled = (
     deviceId,
     agentKey,
     enabled,
+  });
+
+export const devicesCompanionSuiteAction = (
+  deviceId: string,
+  op: CompanionSuiteOp,
+) =>
+  invoke<RemoteCompanionSuiteActionResult>("devices_companion_suite_action", {
+    deviceId,
+    op,
+  });
+
+export const companionSuitesList = () =>
+  invoke<CompanionSuiteStatus[]>("companion_suites_list");
+
+export const companionSuitesCheck = (suiteId?: string | null) =>
+  invoke<CompanionSuiteStatus[]>("companion_suites_check", {
+    suiteId: suiteId ?? null,
+  });
+
+export const companionSuiteUpgrade = (suiteId: string) =>
+  invoke<CompanionSuiteUpgradeResult>("companion_suite_upgrade", {
+    suiteId,
   });
 
 export const devicesSetChannelConfig = (url: string | null, branch?: string) =>
