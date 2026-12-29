@@ -1670,7 +1670,8 @@ pub fn execute_single_signed_command_with_roots(
     let local_device_id = devices::local_device_id(store)?;
     let identity = device_identity::ensure_identity(store)?;
     let now = chrono::Utc::now().timestamp();
-    let _prepared = claim_command_strict(store, message, now)?;
+    let effective_now = super::device_direct::effective_verification_now(&message.envelope, now);
+    let _prepared = claim_command_strict(store, message, effective_now)?;
     let message_id = &message.envelope.message_id;
 
     let (status, reason, target_path) = if payload.target_device != local_device_id {

@@ -44,7 +44,7 @@ const directPage = () => ({
 });
 
 function Probe() {
-  const { devicesPage, refreshDevices, devicesError, devicesLoading, setView } = useDeviceView();
+  const { devicesPage, setDevicesPage, refreshDevices, devicesError, devicesLoading, setView } = useDeviceView();
   return <div>
     <span data-testid="device">{devicesPage?.devices[0]?.name ?? "none"}</span>
     <span data-testid="error">{devicesError ?? ""}</span>
@@ -52,6 +52,18 @@ function Probe() {
     <button data-testid="refresh-btn" onClick={() => void refreshDevices()}>refresh</button>
     <button data-testid="switch-direct" onClick={() => setView("remote-direct")}>switch</button>
     <button data-testid="switch-local" onClick={() => setView("local")}>local</button>
+    <button
+      data-testid="manual-update"
+      onClick={() => {
+        if (!devicesPage) return;
+        setDevicesPage({
+          ...devicesPage,
+          devices: [{ ...devicesPage.devices[0], name: "E470C Manual Toggle" }],
+        });
+      }}
+    >
+      manual
+    </button>
   </div>;
 }
 
@@ -160,5 +172,43 @@ describe("remote device refresh", () => {
       window.dispatchEvent(new Event("focus"));
     });
     expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledTimes(4);
+  });
+
+  it("discards an in-flight silent poll response if a newer manual update landed first", async () => {
+    vi.useFakeTimers();
+    const initial = directPage();
+    const live1 = { ...initial, devices: [{ ...initial.devices[0], name: "E470C Live 1" }] };
+    const stalePoll = { ...initial, devices: [{ ...initial.devices[0], name: "E470C Stale Poll" }] };
+
+    let resolveSlowPoll!: (value: ReturnType<typeof directPage>) => void;
+    const slowPollPromise = new Promise<ReturnType<typeof directPage>>((resolve) => {
+      resolveSlowPoll = resolve;
+    });
+
+    api.devicesGetPage.mockResolvedValue(initial);
+    api.devicesRefreshDeviceDirect
+      .mockResolvedValueOnce(live1)
+      .mockReturnValueOnce(slowPollPromise);
+
+    await act(async () => root.render(<DeviceViewProvider><Probe /></DeviceViewProvider>));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="switch-direct"]')!.click());
+    expect(host.querySelector('[data-testid="device"]')?.textContent).toBe("E470C Live 1");
+
+    // Start the 15s silent poll (remains pending).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(api.devicesRefreshDeviceDirect).toHaveBeenCalledTimes(2);
+
+    // Meanwhile a manual toggle updates the page state.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="manual-update"]')!.click());
+    expect(host.querySelector('[data-testid="device"]')?.textContent).toBe("E470C Manual Toggle");
+
+    // Now the stale silent poll resolves — it must NOT clobber the newer manual update.
+    await act(async () => {
+      resolveSlowPoll(stalePoll);
+      await slowPollPromise;
+    });
+    expect(host.querySelector('[data-testid="device"]')?.textContent).toBe("E470C Manual Toggle");
   });
 });

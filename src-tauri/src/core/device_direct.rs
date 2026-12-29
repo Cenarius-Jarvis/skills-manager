@@ -46,6 +46,9 @@ use super::tool_adapters;
 
 pub const DIRECT_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_DIRECT_PORT: u16 = 17420;
+/// Bounded clock-skew tolerance (seconds) between manager and remote device
+/// for synchronous direct control requests, matching `verify_direct_receipt`.
+pub(crate) const DIRECT_CLOCK_SKEW_SECS: i64 = 30;
 const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
 const DAEMON_TOKEN_SETTING: &str = "device.daemon_token";
 const AGENT_AUTH_PREFIX: &str = "device.agent_auth.";
@@ -1579,6 +1582,21 @@ pub fn collect_direct_state_snapshot_with_hermes(
     if central_skills.is_dir() {
         effective_roots.push(central_skills);
     }
+    // Standard cross-agent shared skills folder (~/.agents/skills, used by
+    // Claude Code, Antigravity, ZCode, OpenClaw, npx skills, etc.) and
+    // Hermes's shared-skills folder are safe read-only inventory roots.
+    if let Some(home) = dirs::home_dir() {
+        let shared_agents_skills = home.join(".agents").join("skills");
+        if shared_agents_skills.is_dir() && !effective_roots.contains(&shared_agents_skills) {
+            effective_roots.push(shared_agents_skills);
+        }
+    }
+    if let Some(hermes_home) = hermes_discovery_home {
+        let hermes_shared = hermes_home.join("shared-skills");
+        if hermes_shared.is_dir() && !effective_roots.contains(&hermes_shared) {
+            effective_roots.push(hermes_shared);
+        }
+    }
     for root in extra_allowed_roots {
         if !effective_roots.contains(root) {
             effective_roots.push(root.clone());
@@ -2116,6 +2134,36 @@ fn execute_preset_op_on_daemon(
     }
 }
 
+/// Tolerate bounded clock skew where the sender's clock is slightly ahead of
+/// this device's clock (up to `DIRECT_CLOCK_SKEW_SECS`) without weakening
+/// expiry checks or replay protection.
+pub(crate) fn effective_verification_now(
+    envelope: &device_envelope::DeviceEnvelope,
+    now: i64,
+) -> i64 {
+    if envelope.issued_at > now
+        && envelope.issued_at <= now.saturating_add(DIRECT_CLOCK_SKEW_SECS)
+        && now < envelope.expires_at
+    {
+        envelope.issued_at
+    } else {
+        now
+    }
+}
+
+fn restore_settings_best_effort(store: &SkillStore, previous: &[(String, Option<String>)]) {
+    for (key, value) in previous {
+        match value {
+            Some(v) => {
+                let _ = store.set_setting(key, v);
+            }
+            None => {
+                let _ = store.delete_setting(key);
+            }
+        }
+    }
+}
+
 fn verify_signed_control_request<T: for<'de> Deserialize<'de>>(
     stream: &mut TcpStream,
     reader: &mut BufReader<TcpStream>,
@@ -2145,6 +2193,7 @@ fn verify_signed_control_request<T: for<'de> Deserialize<'de>>(
     };
     let manager_id = message.envelope.device_id.clone();
     let now = chrono::Utc::now().timestamp();
+    let effective_now = effective_verification_now(&message.envelope, now);
     let claim_res = store.with_conn_mut(|conn| {
         device_pairing::verify_and_claim_paired(
             conn,
@@ -2153,7 +2202,7 @@ fn verify_signed_control_request<T: for<'de> Deserialize<'de>>(
             message.payload_json.as_bytes(),
             &manager_id,
             MessageKind::Command,
-            now,
+            effective_now,
         )
     });
     match claim_res {
@@ -2508,15 +2557,38 @@ fn handle_daemon_connection(
                 write_error_response(&mut stream, 400, format!("{err:#}"));
                 return;
             }
+            let mut rollback_entries: Vec<(String, Option<String>)> = Vec::new();
             if payload.agent_key == "hermes" && hermes_discovery_home.is_some() {
+                let hermes_auth_key = format!("{AGENT_AUTH_PREFIX}hermes");
+                let prev_disabled = match store.get_setting(HERMES_DISCOVERY_DISABLED_SETTING) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        write_error_response(&mut stream, 500, format!("{err:#}"));
+                        return;
+                    }
+                };
+                let prev_auth = match store.get_setting(&hermes_auth_key) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        write_error_response(&mut stream, 500, format!("{err:#}"));
+                        return;
+                    }
+                };
+                rollback_entries.push((
+                    HERMES_DISCOVERY_DISABLED_SETTING.to_string(),
+                    prev_disabled,
+                ));
+                rollback_entries.push((hermes_auth_key.clone(), prev_auth));
+
                 let res = if payload.enabled {
                     store.delete_setting(HERMES_DISCOVERY_DISABLED_SETTING)
                 } else {
                     store
                         .set_setting(HERMES_DISCOVERY_DISABLED_SETTING, "true")
-                        .and_then(|()| store.delete_setting(&format!("{AGENT_AUTH_PREFIX}hermes")))
+                        .and_then(|()| store.delete_setting(&hermes_auth_key))
                 };
                 if let Err(err) = res {
+                    restore_settings_best_effort(store, &rollback_entries);
                     write_error_response(&mut stream, 500, format!("{err:#}"));
                     return;
                 }
@@ -2542,12 +2614,22 @@ fn handle_daemon_connection(
                     return;
                 }
                 let auth_key = format!("{AGENT_AUTH_PREFIX}{}", payload.agent_key);
+                let prev_auth = match store.get_setting(&auth_key) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        write_error_response(&mut stream, 500, format!("{err:#}"));
+                        return;
+                    }
+                };
+                rollback_entries.push((auth_key.clone(), prev_auth));
+
                 let res = if payload.enabled {
                     store.set_setting(&auth_key, &skills_dir.to_string_lossy())
                 } else {
                     store.delete_setting(&auth_key)
                 };
                 if let Err(err) = res {
+                    restore_settings_best_effort(store, &rollback_entries);
                     write_error_response(&mut stream, 500, format!("{err:#}"));
                     return;
                 }
@@ -2559,10 +2641,14 @@ fn handle_daemon_connection(
             ) {
                 Ok(snap) => snap,
                 Err(err) => {
+                    restore_settings_best_effort(store, &rollback_entries);
                     write_error_response(
                         &mut stream,
-                        500,
-                        format!("agent auth updated, but collecting updated state failed: {err:#}"),
+                        400,
+                        format!(
+                            "cannot update agent {:?} (change reverted): {err:#}",
+                            payload.agent_key
+                        ),
                     );
                     return;
                 }
@@ -3059,8 +3145,14 @@ pub fn execute_direct_command(
         target_device: device_id.trim().to_string(),
     };
     let now = chrono::Utc::now().timestamp();
-    let ttl = ttl_secs.unwrap_or(signed_channel::DEFAULT_COMMAND_TTL_SECS);
-    let message = signed_channel::create_signed_command(&identity, device_id, &payload, now, ttl)?;
+    let issued_at = (now - DIRECT_CLOCK_SKEW_SECS).max(1);
+    let max_ttl = device_envelope::max_lifetime(MessageKind::Command);
+    let ttl = ttl_secs
+        .unwrap_or(signed_channel::DEFAULT_COMMAND_TTL_SECS)
+        .saturating_add(DIRECT_CLOCK_SKEW_SECS)
+        .min(max_ttl);
+    let message =
+        signed_channel::create_signed_command(&identity, device_id, &payload, issued_at, ttl)?;
 
     let response: DirectCommandResponse =
         send_json_post(tunnels, device_id, &config, "/v1/commands", &message)?;
@@ -3179,11 +3271,12 @@ fn sign_control_message<P: Serialize>(
 ) -> Result<SignedChannelMessage> {
     let payload_json = serde_json::to_string(payload)?;
     let now = chrono::Utc::now().timestamp();
+    let issued_at = (now - DIRECT_CLOCK_SKEW_SECS).max(1);
     let signed = identity.sign_message(
         MessageKind::Command,
         payload_json.clone().into_bytes(),
-        now,
-        300,
+        issued_at,
+        300 + DIRECT_CLOCK_SKEW_SECS,
     )?;
     Ok(SignedChannelMessage {
         envelope: signed.envelope,
@@ -4678,5 +4771,120 @@ skills:\r
             .find(|t| t.key == "hermes")
             .unwrap()
             .authorized);
+
+        // 4. Receiver tolerates bounded sender-ahead clock skew (<= 30s) and rejects larger skew.
+        let skew_payload = SignedHermesBundledCommandPayload {
+            schema: DIRECT_PROTOCOL_VERSION,
+            target_device: "dev-remote-e470c".to_string(),
+            issued_by: manager_identity.device_id.clone(),
+            agent_key: "hermes".to_string(),
+            skill_name: "github-pr".to_string(),
+            enabled: true,
+        };
+        let skew_json = serde_json::to_string(&skew_payload).unwrap();
+        let future_within = manager_identity
+            .sign_message(
+                MessageKind::Command,
+                skew_json.as_bytes().to_vec(),
+                chrono::Utc::now().timestamp() + 15,
+                300,
+            )
+            .unwrap();
+        let future_within_msg = SignedChannelMessage {
+            envelope: future_within.envelope,
+            signature: hex::encode(future_within.signature),
+            payload_json: skew_json.clone(),
+        };
+        let skew_ok: DirectHermesBundledResponse = send_json_post(
+            &tunnels,
+            "dev-remote-e470c",
+            &cfg,
+            "/v1/hermes-bundled",
+            &future_within_msg,
+        )
+        .unwrap();
+        assert!(skew_ok.ok);
+
+        let future_too_far = manager_identity
+            .sign_message(
+                MessageKind::Command,
+                skew_json.as_bytes().to_vec(),
+                chrono::Utc::now().timestamp() + DIRECT_CLOCK_SKEW_SECS + 30,
+                300,
+            )
+            .unwrap();
+        let future_too_far_msg = SignedChannelMessage {
+            envelope: future_too_far.envelope,
+            signature: hex::encode(future_too_far.signature),
+            payload_json: skew_json,
+        };
+        let skew_err = send_json_post::<_, DirectHermesBundledResponse>(
+            &tunnels,
+            "dev-remote-e470c",
+            &cfg,
+            "/v1/hermes-bundled",
+            &future_too_far_msg,
+        )
+        .unwrap_err();
+        assert!(skew_err.to_string().contains("outside its validity window"));
+
+        // 5. POST /v1/agents rolls back if enabling an agent fails inventory validation,
+        // keeping subsequent GET /v1/state healthy.
+        #[cfg(unix)]
+        {
+            let bad_agent_root = remote_dir.path().join("bad-custom-agent-skills");
+            let foreign_skill = remote_dir.path().join("foreign-unallowed").join("rogue");
+            std::fs::create_dir_all(&bad_agent_root).unwrap();
+            std::fs::create_dir_all(&foreign_skill).unwrap();
+            std::fs::write(foreign_skill.join("SKILL.md"), "---\nname: rogue\n---\n").unwrap();
+            std::os::unix::fs::symlink(&foreign_skill, bad_agent_root.join("rogue")).unwrap();
+
+            let custom_tools = serde_json::json!([{
+                "key": "custom_bad_harness",
+                "display_name": "Bad Harness",
+                "skills_dir": bad_agent_root.to_string_lossy(),
+            }]);
+            remote_store
+                .set_setting("custom_tools", &custom_tools.to_string())
+                .unwrap();
+
+            let bad_enable = send_direct_agent_auth_toggle(
+                &manager_store,
+                &tunnels,
+                "dev-remote-e470c",
+                "custom_bad_harness",
+                true,
+            );
+            assert!(bad_enable.is_err());
+            assert!(bad_enable.unwrap_err().to_string().contains("reverted"));
+            assert!(remote_store
+                .get_setting("device.agent_auth.custom_bad_harness")
+                .unwrap()
+                .is_none());
+
+            // Subsequent /v1/state remains healthy!
+            let healthy = fetch_direct_snapshot(&manager_store, &tunnels, "dev-remote-e470c")
+                .unwrap();
+            assert_eq!(healthy.device_id, "dev-remote-e470c");
+        }
+    }
+
+    #[test]
+    fn effective_verification_now_bounds_clock_skew() {
+        let env = device_envelope::DeviceEnvelope {
+            version: 1,
+            kind: MessageKind::Command,
+            message_id: "cmd-skew".into(),
+            device_id: "dev-a".into(),
+            key_id: "key-a".into(),
+            issued_at: 1015,
+            expires_at: 1315,
+            payload_sha256: "0".repeat(64),
+        };
+        assert_eq!(effective_verification_now(&env, 1000), 1015);
+        assert_eq!(effective_verification_now(&env, 985), 1015);
+        assert_eq!(effective_verification_now(&env, 984), 984);
+        assert_eq!(effective_verification_now(&env, 1020), 1020);
+        assert_eq!(effective_verification_now(&env, 1315), 1315);
     }
 }

@@ -49,6 +49,7 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
   const devicesLoadingRef = useRef(false);
   const silentInFlightRef = useRef(false);
   const lastSilentSyncAtRef = useRef(0);
+  const pageRevisionRef = useRef(0);
 
   const updateDevicesLoading = useCallback((next: boolean) => {
     devicesLoadingRef.current = next;
@@ -56,6 +57,7 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const applyPage = useCallback((page: DevicesPage) => {
+    pageRevisionRef.current += 1;
     setDevicesPageState(page);
     // Only a successful page read can invalidate a remembered selection.
     setViewState((current) => {
@@ -105,9 +107,12 @@ export function DeviceViewProvider({ children }: { children: ReactNode }) {
     if (silentInFlightRef.current || devicesLoadingRef.current) return;
     silentInFlightRef.current = true;
     lastSilentSyncAtRef.current = Date.now();
+    const startRevision = pageRevisionRef.current;
     try {
       const page = await api.devicesRefreshDeviceDirect(deviceId);
-      applyPage(page);
+      if (pageRevisionRef.current === startRevision) {
+        applyPage(page);
+      }
     } catch {
       // Transient background sync errors must not flicker UI or clobber explicit error state.
     } finally {
