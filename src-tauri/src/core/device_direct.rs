@@ -68,6 +68,9 @@ const HERMES_BUNDLED_PREFIX: &str = "device.hermes_bundled.";
 const AVAILABLE_TOOLS_PREFIX: &str = "device.available_tools.";
 const COMPANION_SUITES_PREFIX: &str = "device.companion_suites.";
 const UNREGISTERED_CENTRAL_PREFIX: &str = "device.unregistered_central.";
+const SKILL_TAGS_PREFIX: &str = "device.skill_tags.";
+const SKILL_NOTES_PREFIX: &str = "device.skill_notes.";
+const MAX_REMOTE_DOC_BYTES: usize = 1024 * 1024;
 const HERMES_DISCOVERY_DISABLED_SETTING: &str = "device.hermes_discovery_disabled";
 const DIRECT_STATE_TRUSTED_PREFIX: &str = "device.direct_state_trusted.";
 const DIRECT_REQUEST_PREFIX: &str = "device.direct-request.v1.";
@@ -450,6 +453,55 @@ pub struct DirectAdoptResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RemoteSkillMetaOp {
+    SetTags {
+        skill_name: String,
+        tags: Vec<String>,
+    },
+    SetNote {
+        skill_name: String,
+        note: String,
+    },
+    RenameTag {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteTag {
+        name: String,
+    },
+    GetDocument {
+        skill_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedSkillMetaCommandPayload {
+    pub schema: u32,
+    pub target_device: String,
+    pub issued_by: String,
+    pub op: RemoteSkillMetaOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectSkillMetaResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub central_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_snapshot: Option<DirectStateSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectStateSnapshot {
     pub schema: u32,
     pub device_id: String,
@@ -463,6 +515,10 @@ pub struct DirectStateSnapshot {
     pub library: LibraryReport,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub skill_descriptions: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub skill_tags: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub skill_notes: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<RemotePresetInfo>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -522,6 +578,16 @@ fn companion_suites_key(device_id: &str) -> Result<String> {
 fn unregistered_central_key(device_id: &str) -> Result<String> {
     devices::validate_device_id(device_id)?;
     Ok(format!("{UNREGISTERED_CENTRAL_PREFIX}{device_id}"))
+}
+
+fn skill_tags_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{SKILL_TAGS_PREFIX}{device_id}"))
+}
+
+fn skill_notes_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{SKILL_NOTES_PREFIX}{device_id}"))
 }
 
 fn direct_trusted_key(device_id: &str) -> Result<String> {
@@ -781,6 +847,34 @@ pub fn get_unregistered_central_skills(
         return Ok(Vec::new());
     }
     serde_json::from_str(&raw).context("saved unregistered central skills list is invalid JSON")
+}
+
+pub fn get_skill_tags(
+    store: &SkillStore,
+    device_id: &str,
+) -> Result<HashMap<String, Vec<String>>> {
+    let key = skill_tags_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(HashMap::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    serde_json::from_str(&raw).context("saved remote skill tags map is invalid JSON")
+}
+
+pub fn get_skill_notes(
+    store: &SkillStore,
+    device_id: &str,
+) -> Result<HashMap<String, String>> {
+    let key = skill_notes_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(HashMap::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    serde_json::from_str(&raw).context("saved remote skill notes map is invalid JSON")
 }
 
 // ── Remote-side state collection & HTTP daemon ──
@@ -1802,10 +1896,24 @@ pub fn collect_direct_state_snapshot_with_hermes(
     let library = devices::library_report_from_store(store, &device_id, now)?;
 
     let mut skill_descriptions = HashMap::new();
+    let mut skill_tags = HashMap::new();
+    let mut skill_notes = HashMap::new();
+    let tags_by_id = store.get_tags_map().unwrap_or_default();
+    let notes_by_id = store.get_notes_map().unwrap_or_default();
     if let Ok(skills) = store.get_all_skills() {
         for skill in skills {
             if let Some(desc) = skill.description.filter(|d| !d.trim().is_empty()) {
-                skill_descriptions.insert(skill.name, desc);
+                skill_descriptions.insert(skill.name.clone(), desc);
+            }
+            if let Some(tags) = tags_by_id.get(&skill.id) {
+                if !tags.is_empty() {
+                    skill_tags.insert(skill.name.clone(), tags.clone());
+                }
+            }
+            if let Some(note) = notes_by_id.get(&skill.id) {
+                if !note.trim().is_empty() {
+                    skill_notes.insert(skill.name.clone(), note.clone());
+                }
             }
         }
     }
@@ -1857,12 +1965,187 @@ pub fn collect_direct_state_snapshot_with_hermes(
         state,
         library,
         skill_descriptions,
+        skill_tags,
+        skill_notes,
         presets,
         hermes_bundled,
         available_tools,
         companion_suites,
         unregistered_central_skills,
     })
+}
+
+fn read_skill_document_and_files(central_path: &Path) -> Result<(Option<String>, Vec<String>)> {
+    let doc_path = if central_path.join("SKILL.md").is_file() {
+        Some(central_path.join("SKILL.md"))
+    } else if central_path.join("skill.md").is_file() {
+        Some(central_path.join("skill.md"))
+    } else {
+        None
+    };
+
+    let document = match doc_path {
+        Some(path) => {
+            let meta = std::fs::metadata(&path)?;
+            if meta.len() as usize > MAX_REMOTE_DOC_BYTES {
+                bail!(
+                    "SKILL.md exceeds {} bytes limit ({} bytes)",
+                    MAX_REMOTE_DOC_BYTES,
+                    meta.len()
+                );
+            }
+            Some(std::fs::read_to_string(&path)?)
+        }
+        None => None,
+    };
+
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(central_path)
+        .max_depth(3)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            e.depth() == 0 || (name != ".git" && name != "node_modules" && !name.starts_with('.'))
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(central_path) {
+            files.push(rel.to_string_lossy().replace('\\', "/"));
+            if files.len() >= 100 {
+                break;
+            }
+        }
+    }
+    files.sort();
+    Ok((document, files))
+}
+
+struct SkillMetaOutcome {
+    document: Option<String>,
+    files: Vec<String>,
+    source_type: Option<String>,
+    source_ref: Option<String>,
+    central_path: Option<String>,
+    mutated: bool,
+}
+
+fn execute_skill_meta_op_on_daemon(
+    store: &SkillStore,
+    op: RemoteSkillMetaOp,
+) -> Result<SkillMetaOutcome> {
+    match op {
+        RemoteSkillMetaOp::SetTags { skill_name, tags } => {
+            devices::validate_skill_name(&skill_name)?;
+            let skill = store
+                .get_all_skills()?
+                .into_iter()
+                .find(|s| s.name == skill_name)
+                .with_context(|| format!("skill {skill_name:?} not found on this device"))?;
+            let mut cleaned = Vec::new();
+            for tag in tags {
+                let trimmed = tag.trim().to_string();
+                if !trimmed.is_empty() && trimmed.len() <= 64 && !cleaned.contains(&trimmed) {
+                    cleaned.push(trimmed);
+                }
+            }
+            sync_metadata::with_repo_lock("remote set skill tags", || {
+                store.set_tags_for_skill(&skill.id, &cleaned)?;
+                sync_metadata::write_all_from_db_unlocked(store)
+            })?;
+            Ok(SkillMetaOutcome {
+                document: None,
+                files: Vec::new(),
+                source_type: None,
+                source_ref: None,
+                central_path: None,
+                mutated: true,
+            })
+        }
+        RemoteSkillMetaOp::SetNote { skill_name, note } => {
+            devices::validate_skill_name(&skill_name)?;
+            let skill = store
+                .get_all_skills()?
+                .into_iter()
+                .find(|s| s.name == skill_name)
+                .with_context(|| format!("skill {skill_name:?} not found on this device"))?;
+            if note.len() > 2000 {
+                bail!("skill note exceeds maximum length (2000 bytes)");
+            }
+            store.set_note_for_skill(&skill.id, &note)?;
+            Ok(SkillMetaOutcome {
+                document: None,
+                files: Vec::new(),
+                source_type: None,
+                source_ref: None,
+                central_path: None,
+                mutated: true,
+            })
+        }
+        RemoteSkillMetaOp::RenameTag { old_name, new_name } => {
+            let old_trimmed = old_name.trim();
+            let new_trimmed = new_name.trim();
+            if old_trimmed.is_empty() || new_trimmed.is_empty() || new_trimmed.len() > 64 {
+                bail!("invalid tag rename parameters");
+            }
+            sync_metadata::with_repo_lock("remote rename tag", || {
+                let affected = store.rename_tag(old_trimmed, new_trimmed)?;
+                if !affected.is_empty() {
+                    sync_metadata::write_all_from_db_unlocked(store)?;
+                }
+                Ok(())
+            })?;
+            Ok(SkillMetaOutcome {
+                document: None,
+                files: Vec::new(),
+                source_type: None,
+                source_ref: None,
+                central_path: None,
+                mutated: true,
+            })
+        }
+        RemoteSkillMetaOp::DeleteTag { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                bail!("tag name is required");
+            }
+            sync_metadata::with_repo_lock("remote delete tag", || {
+                let affected = store.delete_tag(trimmed)?;
+                if !affected.is_empty() {
+                    sync_metadata::write_all_from_db_unlocked(store)?;
+                }
+                Ok(())
+            })?;
+            Ok(SkillMetaOutcome {
+                document: None,
+                files: Vec::new(),
+                source_type: None,
+                source_ref: None,
+                central_path: None,
+                mutated: true,
+            })
+        }
+        RemoteSkillMetaOp::GetDocument { skill_name } => {
+            devices::validate_skill_name(&skill_name)?;
+            let skill = store
+                .get_all_skills()?
+                .into_iter()
+                .find(|s| s.name == skill_name)
+                .with_context(|| format!("skill {skill_name:?} not found on this device"))?;
+            let central_dir = PathBuf::from(&skill.central_path);
+            let (document, files) = read_skill_document_and_files(&central_dir)?;
+            Ok(SkillMetaOutcome {
+                document,
+                files,
+                source_type: Some(skill.source_type),
+                source_ref: skill.source_ref,
+                central_path: Some(skill.central_path),
+                mutated: false,
+            })
+        }
+    }
 }
 
 fn has_skill_md(dir: &Path) -> bool {
@@ -3674,6 +3957,56 @@ fn handle_daemon_connection(
             };
             write_json_response(&mut stream, 200, &resp);
         }
+        ("POST", "/v1/skill-meta") => {
+            let Some(payload) = verify_signed_control_request::<SignedSkillMetaCommandPayload>(
+                &mut stream,
+                &mut reader,
+                &headers,
+                store,
+                "remote skill metadata command",
+                |p| (p.schema, &p.issued_by, &p.target_device),
+            ) else {
+                return;
+            };
+            let outcome = match execute_skill_meta_op_on_daemon(store, payload.op) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    write_error_response(&mut stream, 400, format!("{err:#}"));
+                    return;
+                }
+            };
+            let state_snapshot = if outcome.mutated {
+                match collect_direct_state_snapshot_with_hermes(
+                    store,
+                    allowed_roots,
+                    hermes_discovery_home,
+                ) {
+                    Ok(snap) => Some(snap),
+                    Err(err) => {
+                        write_error_response(
+                            &mut stream,
+                            500,
+                            format!(
+                                "remote skill metadata updated, but collecting updated state failed: {err:#}"
+                            ),
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let resp = DirectSkillMetaResponse {
+                ok: true,
+                document: outcome.document,
+                files: outcome.files,
+                source_type: outcome.source_type,
+                source_ref: outcome.source_ref,
+                central_path: outcome.central_path,
+                state_snapshot,
+            };
+            write_json_response(&mut stream, 200, &resp);
+        }
         _ => write_error_response(&mut stream, 404, "not found"),
     }
 }
@@ -4066,6 +4399,14 @@ pub fn import_direct_snapshot(store: &SkillStore, snapshot: &DirectStateSnapshot
     store.set_setting(
         &unregistered_central_key(&snapshot.device_id)?,
         &serde_json::to_string(&snapshot.unregistered_central_skills)?,
+    )?;
+    store.set_setting(
+        &skill_tags_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.skill_tags)?,
+    )?;
+    store.set_setting(
+        &skill_notes_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.skill_notes)?,
     )?;
     Ok(())
 }
@@ -4566,6 +4907,46 @@ pub fn send_direct_adopt_op(
         );
     }
     import_direct_snapshot(store, &response.state_snapshot)?;
+    Ok(response)
+}
+
+pub fn send_direct_skill_meta_op(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    op: RemoteSkillMetaOp,
+) -> Result<DirectSkillMetaResponse> {
+    devices::validate_device_id(device_id)?;
+    let config = get_direct_config(store, device_id)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("direct connection is disabled for {device_id}");
+    }
+    let identity = device_identity::ensure_identity(store)?;
+    let payload = SignedSkillMetaCommandPayload {
+        schema: DIRECT_PROTOCOL_VERSION,
+        target_device: device_id.trim().to_string(),
+        issued_by: identity.device_id.clone(),
+        op,
+    };
+    let message = sign_control_message(&identity, &payload)?;
+
+    let response: DirectSkillMetaResponse = send_json_post(
+        tunnels,
+        device_id,
+        &config,
+        "/v1/skill-meta",
+        &message,
+    )?;
+    if let Some(ref snap) = response.state_snapshot {
+        if snap.device_id != device_id {
+            bail!(
+                "remote device reported id {:?}, expected {:?}",
+                snap.device_id,
+                device_id
+            );
+        }
+        import_direct_snapshot(store, snap)?;
+    }
     Ok(response)
 }
 
@@ -6421,6 +6802,58 @@ skills:\r
         )
         .unwrap_err();
         assert!(install_err.to_string().contains("400"));
+
+        // Remote tags, notes, and SKILL.md document fetch over POST /v1/skill-meta.
+        let tag_res = send_direct_skill_meta_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-adopt",
+            RemoteSkillMetaOp::SetTags {
+                skill_name: "agent-made-skill".into(),
+                tags: vec!["ppt".into(), "custom".into()],
+            },
+        )
+        .unwrap();
+        assert!(tag_res.ok);
+        assert_eq!(
+            get_skill_tags(&manager_store, "dev-remote-adopt")
+                .unwrap()
+                .get("agent-made-skill")
+                .cloned(),
+            Some(vec!["custom".to_string(), "ppt".to_string()])
+        );
+
+        let note_res = send_direct_skill_meta_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-adopt",
+            RemoteSkillMetaOp::SetNote {
+                skill_name: "agent-made-skill".into(),
+                note: "  Made by ppt-maker \n daily use  ".into(),
+            },
+        )
+        .unwrap();
+        assert!(note_res.ok);
+        assert_eq!(
+            get_skill_notes(&manager_store, "dev-remote-adopt")
+                .unwrap()
+                .get("agent-made-skill")
+                .map(String::as_str),
+            Some("Made by ppt-maker   daily use")
+        );
+
+        let doc_res = send_direct_skill_meta_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-adopt",
+            RemoteSkillMetaOp::GetDocument {
+                skill_name: "agent-made-skill".into(),
+            },
+        )
+        .unwrap();
+        assert!(doc_res.ok);
+        assert!(doc_res.document.as_deref().unwrap_or("").contains("# Body"));
+        assert!(doc_res.files.iter().any(|f| f == "SKILL.md"));
 
         stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);

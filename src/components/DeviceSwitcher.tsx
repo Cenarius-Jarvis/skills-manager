@@ -153,17 +153,23 @@ export function DeviceSwitcher() {
             </button>
           ))}
 
-          {(devicesPage?.devices ?? []).length > 0 && <div className="my-1 border-t border-border-subtle" />}
+          <div className="my-1 border-t border-border-subtle" />
 
           {/* Management entry */}
           <button
             role="option"
-            aria-selected={false}
+            aria-selected={location.pathname === "/devices"}
+            data-testid="device-switcher-manage"
             onClick={() => {
               setOpen(false);
               navigate("/devices");
             }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] text-secondary transition-colors hover:bg-surface-hover"
+            className={cn(
+              "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors",
+              location.pathname === "/devices"
+                ? "bg-accent-bg text-primary"
+                : "text-secondary hover:bg-surface-hover"
+            )}
           >
             <Settings2 className="h-3.5 w-3.5 shrink-0 text-muted" />
             <span className="flex-1 truncate">{t("deviceSwitcher.manage")}</span>

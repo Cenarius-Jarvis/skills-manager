@@ -51,6 +51,8 @@ pub struct DeviceWithStatus {
     pub authorized_agents: Vec<device_direct::RemoteAgentInfo>,
     pub direct_connection: device_direct::DirectConnectionView,
     pub skill_descriptions: std::collections::HashMap<String, String>,
+    pub skill_tags: std::collections::HashMap<String, Vec<String>>,
+    pub skill_notes: std::collections::HashMap<String, String>,
     pub presets: Vec<device_direct::RemotePresetInfo>,
     pub hermes_bundled:
         std::collections::HashMap<String, Vec<device_direct::HermesBundledSkillInfo>>,
@@ -74,6 +76,16 @@ pub struct RemoteAdoptActionResult {
     pub adopted: Vec<String>,
     pub skipped: Vec<String>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteSkillMetaActionResult {
+    pub page: Option<DevicesPage>,
+    pub document: Option<String>,
+    pub files: Vec<String>,
+    pub source_type: Option<String>,
+    pub source_ref: Option<String>,
+    pub central_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,6 +173,8 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             device_direct::get_direct_view(store, &row.id).map_err(AppError::db)?;
         let skill_descriptions =
             device_direct::get_skill_descriptions(store, &row.id).map_err(AppError::db)?;
+        let skill_tags = device_direct::get_skill_tags(store, &row.id).map_err(AppError::db)?;
+        let skill_notes = device_direct::get_skill_notes(store, &row.id).map_err(AppError::db)?;
         let presets = device_direct::get_remote_presets(store, &row.id).map_err(AppError::db)?;
         let hermes_bundled =
             device_direct::get_hermes_bundled(store, &row.id).map_err(AppError::db)?;
@@ -188,6 +202,8 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             authorized_agents,
             direct_connection,
             skill_descriptions,
+            skill_tags,
+            skill_notes,
             presets,
             hermes_bundled,
             available_tools,
@@ -648,6 +664,35 @@ pub async fn devices_remote_adopt_action(
             adopted: resp.adopted,
             skipped: resp.skipped,
             errors: resp.errors,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_remote_skill_meta_action(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    op: device_direct::RemoteSkillMetaOp,
+) -> Result<RemoteSkillMetaActionResult, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = device_direct::send_direct_skill_meta_op(&store, &tunnels, &device_id, op)
+            .map_err(AppError::network)?;
+        let page = if resp.state_snapshot.is_some() {
+            Some(build_page(&store)?)
+        } else {
+            None
+        };
+        Ok(RemoteSkillMetaActionResult {
+            page,
+            document: resp.document,
+            files: resp.files,
+            source_type: resp.source_type,
+            source_ref: resp.source_ref,
+            central_path: resp.central_path,
         })
     })
     .await?

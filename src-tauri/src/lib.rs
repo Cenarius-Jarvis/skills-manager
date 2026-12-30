@@ -1167,6 +1167,7 @@ pub fn run() {
             commands::devices::devices_companion_suite_action,
             commands::devices::devices_remote_install_action,
             commands::devices::devices_remote_adopt_action,
+            commands::devices::devices_remote_skill_meta_action,
             commands::devices::companion_suites_list,
             commands::devices::companion_suites_check,
             commands::devices::companion_suite_upgrade,

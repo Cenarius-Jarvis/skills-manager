@@ -3,7 +3,6 @@ import { DragDropContext, Droppable, Draggable, type DropResult } from "@hello-p
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   Layers,
-  Monitor,
   Globe,
   Download,
   Settings,
@@ -168,10 +167,11 @@ export function Sidebar() {
     localStorage.setItem("skills-manager:tool-order", JSON.stringify(reordered.map((t) => t.key)));
   };
 
+  // Device management lives in the top DeviceSwitcher dropdown so the main
+  // sidebar nav stays focused on daily library and install workflows.
   const NAV_ITEMS = [
     { name: t("sidebar.mySkills"), path: "/my-skills", icon: Layers },
     { name: t("sidebar.installSkills"), path: "/install", icon: Download },
-    { name: t("sidebar.devices"), path: "/devices", icon: Monitor },
   ];
 
   // Backup is reached from Settings.

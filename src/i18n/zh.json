@@ -301,6 +301,14 @@
       "adoptedBatch": "已将 {{count}} 个本地 Skill 全部收入中央库",
       "adoptedPartial": "已收入 {{adopted}} 个 Skill，另有 {{failed}} 个存在冲突或错误，请单独核对"
     },
+    "detail": {
+      "source": "来源",
+      "sourceType": "类型",
+      "path": "远程路径",
+      "files": "文件 ({{count}})",
+      "noDocument": "未读取到 SKILL.md 文档内容。",
+      "loadFailed": "读取远程技能文档失败"
+    },
     "bundledSkills": {
       "tabMySkills": "我的技能（软链接）",
       "tabBundled": "官方自带（配置开关）",

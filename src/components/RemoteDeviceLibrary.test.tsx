@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   devicesCreateSignedInstruction: vi.fn(),
   devicesGetPage: vi.fn(),
   devicesRemoteAdoptAction: vi.fn(),
+  devicesRemoteSkillMetaAction: vi.fn(),
   navigate: vi.fn(),
 }));
 
@@ -16,6 +17,7 @@ vi.mock("../lib/tauri", () => ({
   devicesCreateSignedInstruction: mocks.devicesCreateSignedInstruction,
   devicesGetPage: mocks.devicesGetPage,
   devicesRemoteAdoptAction: mocks.devicesRemoteAdoptAction,
+  devicesRemoteSkillMetaAction: mocks.devicesRemoteSkillMetaAction,
 }));
 vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
 vi.mock("sonner", () => ({
@@ -391,6 +393,123 @@ it("surfaces agent-created unmanaged skills and unregistered central folders for
     expect(mocks.devicesRemoteAdoptAction).toHaveBeenCalledWith("dev-remote", {
       op: "adopt_all_unmanaged",
     });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("filters remote skills by tag, edits remote note & tags, and opens remote SKILL.md detail sheet", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const directDevice: DeviceWithStatus = {
+    ...richDevice,
+    direct_connection: {
+      mode: "ssh_tunnel",
+      ssh_host: "E470C",
+      ssh_port: null,
+      remote_port: 17420,
+      base_url: null,
+      has_token: false,
+      insecure_skip_tls_verify: false,
+    },
+    skill_descriptions: {
+      "alpha-skill": "Alpha description",
+      "beta-skill": "Beta description",
+    },
+    skill_tags: {
+      "alpha-skill": ["work", "ppt"],
+    },
+    skill_notes: {
+      "alpha-skill": "Daily driver",
+    },
+  };
+  mocks.devicesRemoteSkillMetaAction.mockImplementation(async (_deviceId: string, op: { op: string }) => {
+    if (op.op === "get_document") {
+      return {
+        page: null,
+        document: "# Alpha Skill\nRemote doc body",
+        files: ["SKILL.md", "scripts/run.sh"],
+        source_type: "git",
+        source_ref: "https://example.com/alpha.git",
+        central_path: "/home/john/.skills-manager/skills/alpha-skill",
+      };
+    }
+    return {
+      page: {
+        channel: {
+          configured: false,
+          url_redacted: null,
+          branch: "skills-manager-devices",
+          local_device_id: "dev-win",
+          local_device_name: "win",
+          online_threshold_secs: 900,
+        },
+        devices: [directDevice],
+        instructions: [],
+      },
+      document: null,
+      files: [],
+    };
+  });
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <RemoteDeviceLibrary
+          device={directDevice}
+          instructions={[]}
+          loading={false}
+          onRefresh={() => {}}
+        />
+      )
+    );
+
+    const alphaCard = host.querySelector('[data-testid="remote-skill-card-alpha-skill"]')!;
+    expect(alphaCard.textContent).toContain("Alpha description");
+    expect(alphaCard.textContent).toContain("Daily driver");
+    expect(alphaCard.textContent).toContain("ppt");
+
+    // Click tag filter pill "ppt" -> hides beta-skill, keeps alpha-skill.
+    const pptPill = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "ppt"
+    )!;
+    await act(async () => {
+      pptPill.click();
+    });
+    expect(host.querySelector('[data-testid="remote-skill-card-alpha-skill"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-skill-card-beta-skill"]')).toBeNull();
+
+    // Edit note inline on alpha-skill.
+    const noteBtn = Array.from(alphaCard.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Daily driver"
+    )!;
+    await act(async () => {
+      noteBtn.click();
+    });
+    const noteInput = alphaCard.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      setInputValue(noteInput, "Updated note");
+      noteInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(mocks.devicesRemoteSkillMetaAction).toHaveBeenCalledWith("dev-remote", {
+      op: "set_note",
+      skill_name: "alpha-skill",
+      note: "Updated note",
+    });
+
+    // Click alpha-skill card -> opens remote detail sheet and fetches SKILL.md.
+    await act(async () => {
+      alphaCard.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(mocks.devicesRemoteSkillMetaAction).toHaveBeenCalledWith("dev-remote", {
+      op: "get_document",
+      skill_name: "alpha-skill",
+    });
+    expect(document.body.textContent).toContain("Remote doc body");
   } finally {
     await act(async () => root.unmount());
     host.remove();

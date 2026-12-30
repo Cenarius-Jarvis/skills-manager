@@ -301,6 +301,14 @@
       "adoptedBatch": "Adopted {{count}} local skill(s) into the central library",
       "adoptedPartial": "Adopted {{adopted}} skill(s); {{failed}} skipped or failed due to conflict"
     },
+    "detail": {
+      "source": "Source",
+      "sourceType": "Type",
+      "path": "Remote path",
+      "files": "Files ({{count}})",
+      "noDocument": "No SKILL.md document found.",
+      "loadFailed": "Failed to load remote skill document"
+    },
     "bundledSkills": {
       "tabMySkills": "My Skills (Symlink)",
       "tabBundled": "Bundled (Config)",

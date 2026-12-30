@@ -1163,6 +1163,8 @@ export interface DeviceWithStatus {
   authorized_agents?: RemoteAgentInfo[];
   direct_connection?: DirectConnectionView;
   skill_descriptions?: Record<string, string>;
+  skill_tags?: Record<string, string[]>;
+  skill_notes?: Record<string, string>;
   presets?: RemotePresetInfo[];
   hermes_bundled?: Record<string, HermesBundledSkillInfo[]>;
   available_tools?: RemoteToolOption[];
@@ -1222,6 +1224,40 @@ export interface RemoteAdoptActionResult {
   adopted: string[];
   skipped: string[];
   errors: string[];
+}
+
+export type RemoteSkillMetaOp =
+  | {
+      op: "set_tags";
+      skill_name: string;
+      tags: string[];
+    }
+  | {
+      op: "set_note";
+      skill_name: string;
+      note: string;
+    }
+  | {
+      op: "rename_tag";
+      old_name: string;
+      new_name: string;
+    }
+  | {
+      op: "delete_tag";
+      name: string;
+    }
+  | {
+      op: "get_document";
+      skill_name: string;
+    };
+
+export interface RemoteSkillMetaActionResult {
+  page?: DevicesPage | null;
+  document?: string | null;
+  files: string[];
+  source_type?: string | null;
+  source_ref?: string | null;
+  central_path?: string | null;
 }
 
 export interface DeviceChannelStatus {
@@ -1323,6 +1359,15 @@ export const devicesRemoteAdoptAction = (
   op: RemoteAdoptOp,
 ) =>
   invoke<RemoteAdoptActionResult>("devices_remote_adopt_action", {
+    deviceId,
+    op,
+  });
+
+export const devicesRemoteSkillMetaAction = (
+  deviceId: string,
+  op: RemoteSkillMetaOp,
+) =>
+  invoke<RemoteSkillMetaActionResult>("devices_remote_skill_meta_action", {
     deviceId,
     op,
   });
