@@ -8,14 +8,19 @@ import type { DeviceWithStatus } from "../lib/tauri";
 const mocks = vi.hoisted(() => ({
   devicesCreateSignedInstruction: vi.fn(),
   devicesGetPage: vi.fn(),
+  devicesRemoteAdoptAction: vi.fn(),
   navigate: vi.fn(),
 }));
 
 vi.mock("../lib/tauri", () => ({
   devicesCreateSignedInstruction: mocks.devicesCreateSignedInstruction,
   devicesGetPage: mocks.devicesGetPage,
+  devicesRemoteAdoptAction: mocks.devicesRemoteAdoptAction,
 }));
 vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
+}));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }) }));
 vi.mock("react-router-dom", () => ({ useNavigate: () => mocks.navigate }));
 vi.mock("../views/Devices", () => ({ StateBadge: () => null }));
@@ -300,6 +305,92 @@ it("publishes signed link-local and remove instructions when toggling agents", a
     });
     expect(dialog!.querySelector('[data-testid="agent-assignment-error"]')?.textContent)
       .toContain("direct connection failed");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("surfaces agent-created unmanaged skills and unregistered central folders for one-click adoption", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mocks.devicesRemoteAdoptAction.mockResolvedValue({
+    page: {
+      channel: {
+        configured: false,
+        url_redacted: null,
+        branch: "skills-manager-devices",
+        local_device_id: "dev-win",
+        local_device_name: "win",
+        online_threshold_secs: 900,
+      },
+      devices: [richDevice],
+      instructions: [],
+    },
+    adopted: ["agent-made"],
+    skipped: [],
+    errors: [],
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const deviceWithUnmanaged: DeviceWithStatus = {
+    ...richDevice,
+    authorized_agents: [
+      { key: "hermes-ppt-maker", name: "Hermes ppt-maker", root_path: "/home/john/.hermes/profiles/ppt-maker/skills" },
+    ],
+    direct_connection: {
+      mode: "ssh_tunnel",
+      ssh_host: "E470C",
+      ssh_port: null,
+      remote_port: 17420,
+      base_url: null,
+      has_token: false,
+      insecure_skip_tls_verify: false,
+    },
+    skill_records: [
+      ...richDevice.skill_records,
+      {
+        device_id: "dev-remote",
+        agent_key: "hermes-ppt-maker",
+        skill_name: "agent-made",
+        content_hash: "h3",
+        deployed_at: 210,
+        reported_commit: "direct",
+      },
+    ],
+    unregistered_central_skills: ["central-orphan"],
+  };
+  try {
+    await act(async () =>
+      root.render(
+        <RemoteDeviceLibrary
+          device={deviceWithUnmanaged}
+          instructions={[]}
+          loading={false}
+          onRefresh={() => {}}
+        />
+      )
+    );
+    expect(host.querySelector('[data-testid="remote-unmanaged-panel"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-unmanaged-item-agent-made"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="remote-unmanaged-item-central-orphan"]')).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-adopt-item-agent-made"]')?.click();
+    });
+    expect(mocks.devicesRemoteAdoptAction).toHaveBeenCalledWith("dev-remote", {
+      op: "adopt_agent_skill",
+      agent_key: "hermes-ppt-maker",
+      skill_name: "agent-made",
+    });
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-adopt-all-btn"]')?.click();
+    });
+    expect(mocks.devicesRemoteAdoptAction).toHaveBeenCalledWith("dev-remote", {
+      op: "adopt_all_unmanaged",
+    });
   } finally {
     await act(async () => root.unmount());
     host.remove();

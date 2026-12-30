@@ -286,8 +286,21 @@
     "hermesDefaultTag": "Default main",
     "sharedGlobally": "Shared globally",
     "sharedGloballyHint": "Enabled in Hermes shared-skills; automatically active for all Hermes agents without duplicating symlinks.",
-    "localOnlySkill": "Local only",
-    "localOnlyCannotToggleHint": "This skill only exists in this directory and is not in the device's central library yet.",
+    "localOnlySkill": "Unmanaged",
+    "localOnlyCannotToggleHint": "This skill only exists in this directory and is not in the device's central library yet. Adopt it into the central library first.",
+    "adopt": {
+      "unmanagedTag": "Agent-created",
+      "adoptButton": "Adopt to Library",
+      "adoptAllButton": "Adopt All",
+      "adoptHint": "Move this skill into the device's central library and replace the original folder with a symlink so it can be managed and assigned freely.",
+      "bannerTitle": "{{count}} agent-created local skill(s) ready to adopt",
+      "bannerDesc": "Adopt them into the remote central library (replacing originals with symlinks) to toggle and assign across any agent.",
+      "sourceAgent": "In {{agent}}",
+      "sourceCentral": "Unregistered central dir",
+      "adoptedSingle": "Adopted \"{{skill}}\" into the central library",
+      "adoptedBatch": "Adopted {{count}} local skill(s) into the central library",
+      "adoptedPartial": "Adopted {{adopted}} skill(s); {{failed}} skipped or failed due to conflict"
+    },
     "bundledSkills": {
       "tabMySkills": "My Skills (Symlink)",
       "tabBundled": "Bundled (Config)",
@@ -892,7 +905,18 @@
         "imported": "Imported"
       }
     },
-    "remoteNotice": "You are viewing remote device context — installing to this machine requires switching back to \"This machine\"."
+    "remoteNotice": "You are viewing a remote device without direct connection — switch back to \"This machine\" to install locally.",
+    "remoteDirect": {
+      "targetBanner": "Install target: {{name}} (Direct) — Open-source skills will install directly into this device's central library",
+      "openLibrary": "Open Remote Library",
+      "tabAgentCreated": "Adopt Agent Skills",
+      "installingToast": "Installing \"{{name}}\" onto {{device}}...",
+      "installedToast": "Installed \"{{name}}\" into {{device}}'s central library",
+      "agentCreatedTitle": "{{name}} · Adopt Agent-Created Skills",
+      "agentCreatedDesc": "New skills written directly by an Agent in its own folder are automatically discovered here. Click \"Adopt to Library\" to move them into the central library with a symlink in place so Skills Manager can manage and share them.",
+      "agentCreatedEmptyTitle": "All local skills are already managed",
+      "agentCreatedEmptyDesc": "After an Agent creates a new skill on the remote device, click Rescan here to adopt it into the central library in one click."
+    }
   },
   "settings": {
     "title": "Settings",

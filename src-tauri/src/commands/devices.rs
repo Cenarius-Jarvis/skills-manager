@@ -56,6 +56,24 @@ pub struct DeviceWithStatus {
         std::collections::HashMap<String, Vec<device_direct::HermesBundledSkillInfo>>,
     pub available_tools: Vec<device_direct::RemoteToolOption>,
     pub companion_suites: Vec<companion_suites::CompanionSuiteStatus>,
+    pub unregistered_central_skills: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteInstallActionResult {
+    pub page: DevicesPage,
+    pub installed_names: Vec<String>,
+    pub assigned: usize,
+    pub assign_errors: Vec<String>,
+    pub preview: Option<crate::commands::skills::GitPreviewResult>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteAdoptActionResult {
+    pub page: DevicesPage,
+    pub adopted: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -150,6 +168,8 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             device_direct::get_available_tools(store, &row.id).map_err(AppError::db)?;
         let companion_suites =
             device_direct::get_companion_suites(store, &row.id).map_err(AppError::db)?;
+        let unregistered_central_skills =
+            device_direct::get_unregistered_central_skills(store, &row.id).map_err(AppError::db)?;
         let name = if row.name == row.id {
             sources.iter().find(|source| source.device_id.as_deref() == Some(row.id.as_str()))
                 .map(|source| source.name.clone()).unwrap_or(row.name)
@@ -172,6 +192,7 @@ fn build_page(store: &SkillStore) -> Result<DevicesPage, AppError> {
             hermes_bundled,
             available_tools,
             companion_suites,
+            unregistered_central_skills,
         });
     }
     let instructions = crate::core::device_receipts::published_requests(store).map_err(AppError::db)?;
@@ -580,6 +601,53 @@ pub async fn devices_companion_suite_action(
             page,
             suites: resp.suites,
             upgrade_result: resp.upgrade_result,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_remote_install_action(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    op: device_direct::RemoteInstallOp,
+) -> Result<RemoteInstallActionResult, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = device_direct::send_direct_install_op(&store, &tunnels, &device_id, op)
+            .map_err(AppError::network)?;
+        let page = build_page(&store)?;
+        Ok(RemoteInstallActionResult {
+            page,
+            installed_names: resp.installed_names,
+            assigned: resp.assigned,
+            assign_errors: resp.assign_errors,
+            preview: resp.preview,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn devices_remote_adopt_action(
+    store: State<'_, Arc<SkillStore>>,
+    tunnels: State<'_, Arc<SshTunnelManager>>,
+    device_id: String,
+    op: device_direct::RemoteAdoptOp,
+) -> Result<RemoteAdoptActionResult, AppError> {
+    let store = store.inner().clone();
+    let tunnels = tunnels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = device_direct::send_direct_adopt_op(&store, &tunnels, &device_id, op)
+            .map_err(AppError::network)?;
+        let page = build_page(&store)?;
+        Ok(RemoteAdoptActionResult {
+            page,
+            adopted: resp.adopted,
+            skipped: resp.skipped,
+            errors: resp.errors,
         })
     })
     .await?

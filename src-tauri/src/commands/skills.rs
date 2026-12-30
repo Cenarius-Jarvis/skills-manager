@@ -356,7 +356,7 @@ pub struct GitSkillSource {
     pub locator_skill_id: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GitSkillPreview {
     /// Path relative to the resolved scan root, using `/` separators. Stable key.
     pub rel_path: String,
@@ -364,13 +364,13 @@ pub struct GitSkillPreview {
     pub description: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GitPreviewResult {
     pub temp_dir: String,
     pub skills: Vec<GitSkillPreview>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SkillInstallItem {
     pub rel_path: String,
     pub name: String,
@@ -1762,12 +1762,298 @@ pub async fn confirm_git_install(
 #[tauri::command]
 pub async fn cancel_git_preview(temp_dir: String) -> Result<(), AppError> {
     tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(temp_path) = validate_clone_temp_path(&temp_dir) {
-            git_fetcher::cleanup_temp(&temp_path);
-        }
+        cancel_git_preview_headless(&temp_dir);
         Ok(())
     })
     .await?
+}
+
+/// Headless equivalent of `install_from_skillssh` used by the direct remote daemon.
+pub(crate) fn install_from_skillssh_headless(
+    store: &SkillStore,
+    source: &str,
+    skill_id: &str,
+) -> Result<(String, String), AppError> {
+    let source = source.trim();
+    let skill_id = skill_id.trim();
+    if source.is_empty()
+        || skill_id.is_empty()
+        || source.starts_with('-')
+        || source.contains("..")
+        || source.chars().any(char::is_whitespace)
+        || skill_id.contains("..")
+        || skill_id.contains('/')
+        || skill_id.contains('\\')
+        || skill_id.chars().any(char::is_whitespace)
+    {
+        return Err(AppError::invalid_input(
+            "Invalid skills.sh source or skill_id",
+        ));
+    }
+
+    let proxy_url = store.proxy_url();
+    let cancel = AtomicBool::new(false);
+    let noop_progress = |_phase: &str| {};
+
+    if !source.contains('/') {
+        let site_url = format!("https://skills.sh/site/{source}/{skill_id}");
+        let outcome = install_site_skill(
+            store,
+            &site_url,
+            None,
+            proxy_url.as_deref(),
+            &noop_progress,
+            &cancel,
+        );
+        log_install_outcome(store, "well-known", outcome.as_ref());
+        return outcome;
+    }
+
+    let outcome = (|| -> Result<(String, String), AppError> {
+        let repo_url = format!("https://github.com/{source}.git");
+        git_fetcher::validate_git_url(&repo_url).map_err(AppError::git)?;
+        let temp_dir = git_fetcher::clone_repo_ref_with_progress(
+            &repo_url,
+            None,
+            Some(&cancel),
+            proxy_url.as_deref(),
+            None,
+        )
+        .map_err(AppError::classify_git_error)?;
+
+        let install_result = (|| -> Result<(String, String), AppError> {
+            let _lock =
+                RepoLock::acquire_foreground("install skillssh skill").map_err(AppError::db)?;
+            let skill_dir = resolve_skill_dir(&temp_dir, None, Some(skill_id))?;
+            let revision = git_fetcher::get_head_revision(&temp_dir).map_err(AppError::git)?;
+            let source_ref = format!("{source}/{skill_id}");
+            let (install_name, destination) =
+                resolve_skillssh_install_target(store, &source_ref, skill_id)?;
+            let result = installer::install_skill_dir_to_destination(
+                &skill_dir,
+                &install_name,
+                &destination,
+            )
+            .map_err(AppError::io)?;
+            let metadata = InstallSourceMetadata {
+                source_type: "skillssh".to_string(),
+                source_ref: Some(source_ref),
+                source_ref_resolved: Some(repo_url.clone()),
+                source_subpath: git_fetcher::relative_subpath(&temp_dir, &skill_dir),
+                source_branch: None,
+                source_revision: Some(revision.clone()),
+                remote_revision: Some(revision),
+                update_status: "up_to_date".to_string(),
+            };
+            let skill_name = result.name.clone();
+            let new_id = store_installed_skill_unlocked(store, &result, &metadata, None)?;
+            Ok((new_id, skill_name))
+        })();
+
+        git_fetcher::cleanup_temp(&temp_dir);
+        install_result
+    })();
+
+    log_install_outcome(store, "skillssh", outcome.as_ref());
+    outcome
+}
+
+/// Headless equivalent of `preview_git_install` used by the direct remote daemon.
+pub(crate) fn preview_git_install_headless(
+    store: &SkillStore,
+    repo_url: &str,
+) -> Result<GitPreviewResult, AppError> {
+    let repo_url = repo_url.trim();
+    if repo_url.is_empty() {
+        return Err(AppError::invalid_input("Repository URL is required"));
+    }
+    let proxy_url = store.proxy_url();
+    let cancel = AtomicBool::new(false);
+
+    if well_known::is_site_ref(repo_url) {
+        let downloaded = well_known::download_site_skill(repo_url, proxy_url.as_deref())
+            .map_err(AppError::network)?;
+        let result = (|| -> Result<GitPreviewResult, AppError> {
+            let dirs = collect_git_skill_dirs(&downloaded.skill_dir);
+            if dirs.is_empty() {
+                return Err(AppError::not_found("Downloaded source contains no skills"));
+            }
+            let skills = dirs
+                .iter()
+                .map(|dir| {
+                    let meta = skill_metadata::parse_skill_md(dir);
+                    let rel_path = skill_rel_key(&downloaded.skill_dir, dir);
+                    let basename = dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| rel_path.clone());
+                    let name = meta
+                        .name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(basename);
+                    GitSkillPreview {
+                        rel_path,
+                        name,
+                        description: meta.description,
+                    }
+                })
+                .collect();
+            Ok(GitPreviewResult {
+                temp_dir: downloaded.temp_dir.to_string_lossy().to_string(),
+                skills,
+            })
+        })();
+        if result.is_err() {
+            well_known::cleanup_temp(&downloaded.temp_dir);
+        }
+        return result;
+    }
+
+    git_fetcher::validate_git_url(repo_url).map_err(AppError::git)?;
+    let parsed = git_fetcher::parse_git_source_resolved(repo_url, proxy_url.as_deref());
+    let temp_dir = git_fetcher::clone_repo_ref_scoped(
+        &parsed.clone_url,
+        parsed.branch.as_deref(),
+        parsed.subpath.as_deref(),
+        Some(&cancel),
+        proxy_url.as_deref(),
+        None,
+    )
+    .map_err(AppError::classify_git_error)?;
+
+    let build_preview = || -> Result<GitPreviewResult, AppError> {
+        let skill_dir = resolve_skill_dir(&temp_dir, parsed.subpath.as_deref(), None)?;
+        let dirs = collect_git_skill_dirs(&skill_dir);
+        let skills: Vec<GitSkillPreview> = dirs
+            .iter()
+            .map(|dir| {
+                let meta = skill_metadata::parse_skill_md(dir);
+                let rel_path = skill_rel_key(&skill_dir, dir);
+                let basename = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rel_path.clone());
+                let name = meta
+                    .name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(basename);
+                GitSkillPreview {
+                    rel_path,
+                    name,
+                    description: meta.description,
+                }
+            })
+            .collect();
+        Ok(GitPreviewResult {
+            temp_dir: temp_dir.to_string_lossy().to_string(),
+            skills,
+        })
+    };
+
+    build_preview().inspect_err(|_e| {
+        git_fetcher::cleanup_temp(&temp_dir);
+    })
+}
+
+/// Headless equivalent of `confirm_git_install` used by the direct remote daemon.
+/// Returns the final installed skill names in central library order.
+pub(crate) fn confirm_git_install_headless(
+    store: &SkillStore,
+    repo_url: &str,
+    temp_dir: &str,
+    items: &[SkillInstallItem],
+) -> Result<Vec<String>, AppError> {
+    let repo_url = repo_url.trim();
+    let proxy_url = store.proxy_url();
+    if well_known::is_site_ref(repo_url) {
+        let temp_path = validate_clone_temp_path(temp_dir)?;
+        let result: Result<Vec<String>, AppError> = (|| {
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            let skill_dir = well_known::skill_dir_from_temp(&temp_path)
+                .map_err(|error| AppError::invalid_input(error.to_string()))?;
+            let all_dirs = collect_git_skill_dirs(&skill_dir);
+            let _lock = RepoLock::acquire_foreground("confirm website skill install")
+                .map_err(AppError::db)?;
+            let mut installed = Vec::new();
+            for dir in &all_dirs {
+                let rel_key = skill_rel_key(&skill_dir, dir);
+                let item = match items.iter().find(|item| item.rel_path == rel_key) {
+                    Some(item) => item,
+                    None => continue,
+                };
+                let (skill_id, res) = install_site_skill_dir(
+                    store,
+                    repo_url,
+                    dir,
+                    Some(item.name.as_str()),
+                    repo_url,
+                    None,
+                    None,
+                )?;
+                let outcome: Result<(String, String), AppError> = Ok((skill_id, res.name.clone()));
+                log_install_outcome(store, "well-known", outcome.as_ref());
+                installed.push(res.name);
+            }
+            Ok(installed)
+        })();
+        well_known::cleanup_temp(&temp_path);
+        return result;
+    }
+
+    let temp_path = validate_clone_temp_path(temp_dir)?;
+    let result: Result<Vec<String>, AppError> = (|| {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parsed = git_fetcher::parse_git_source_resolved(repo_url, proxy_url.as_deref());
+        let skill_dir = resolve_skill_dir(&temp_path, parsed.subpath.as_deref(), None)?;
+        let all_dirs = collect_git_skill_dirs(&skill_dir);
+        let revision = git_fetcher::get_head_revision(&temp_path).map_err(AppError::git)?;
+        let _lock =
+            RepoLock::acquire_foreground("confirm git install").map_err(AppError::db)?;
+        let mut installed = Vec::new();
+        for dir in &all_dirs {
+            let rel_key = skill_rel_key(&skill_dir, dir);
+            let item = match items.iter().find(|i| i.rel_path == rel_key) {
+                Some(i) => i,
+                None => continue,
+            };
+            let custom_name = item.name.trim();
+            let install_name = if custom_name.is_empty() {
+                None
+            } else {
+                Some(custom_name)
+            };
+            let res = installer::install_from_git_dir(dir, install_name).map_err(AppError::io)?;
+            let subpath = git_fetcher::relative_subpath(&temp_path, dir);
+            let metadata = InstallSourceMetadata {
+                source_type: "git".to_string(),
+                source_ref: Some(repo_url.to_string()),
+                source_ref_resolved: Some(parsed.clone_url.clone()),
+                source_subpath: subpath,
+                source_branch: parsed.branch.clone(),
+                source_revision: Some(revision.clone()),
+                remote_revision: Some(revision.clone()),
+                update_status: "up_to_date".to_string(),
+            };
+            let skill_id = store_installed_skill_unlocked(store, &res, &metadata, None)?;
+            let outcome: Result<(String, String), AppError> = Ok((skill_id, res.name.clone()));
+            log_install_outcome(store, "git", outcome.as_ref());
+            installed.push(res.name);
+        }
+        Ok(installed)
+    })();
+    git_fetcher::cleanup_temp(&temp_path);
+    result
+}
+
+/// Clean up a preview temp directory without requiring Tauri runtime state.
+pub(crate) fn cancel_git_preview_headless(temp_dir: &str) {
+    if let Ok(temp_path) = validate_clone_temp_path(temp_dir) {
+        git_fetcher::cleanup_temp(&temp_path);
+    }
 }
 
 #[tauri::command]

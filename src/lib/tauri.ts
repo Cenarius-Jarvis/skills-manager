@@ -1167,6 +1167,61 @@ export interface DeviceWithStatus {
   hermes_bundled?: Record<string, HermesBundledSkillInfo[]>;
   available_tools?: RemoteToolOption[];
   companion_suites?: CompanionSuiteStatus[];
+  unregistered_central_skills?: string[];
+}
+
+export type RemoteInstallOp =
+  | {
+      op: "install_skills_sh";
+      source: string;
+      skill_id: string;
+      assign_agent_keys?: string[];
+    }
+  | {
+      op: "preview_git";
+      repo_url: string;
+    }
+  | {
+      op: "confirm_git";
+      repo_url: string;
+      temp_dir: string;
+      items: { rel_path: string; name: string }[];
+      assign_agent_keys?: string[];
+    }
+  | {
+      op: "cancel_git_preview";
+      temp_dir: string;
+    };
+
+export interface RemoteInstallActionResult {
+  page: DevicesPage;
+  installed_names: string[];
+  assigned: number;
+  assign_errors: string[];
+  preview?: GitPreviewResult | null;
+}
+
+export type RemoteAdoptOp =
+  | {
+      op: "adopt_agent_skill";
+      agent_key: string;
+      skill_name: string;
+      new_name?: string | null;
+      overwrite?: boolean;
+    }
+  | {
+      op: "adopt_central_skill";
+      skill_name: string;
+    }
+  | {
+      op: "adopt_all_unmanaged";
+    };
+
+export interface RemoteAdoptActionResult {
+  page: DevicesPage;
+  adopted: string[];
+  skipped: string[];
+  errors: string[];
 }
 
 export interface DeviceChannelStatus {
@@ -1250,6 +1305,24 @@ export const devicesCompanionSuiteAction = (
   op: CompanionSuiteOp,
 ) =>
   invoke<RemoteCompanionSuiteActionResult>("devices_companion_suite_action", {
+    deviceId,
+    op,
+  });
+
+export const devicesRemoteInstallAction = (
+  deviceId: string,
+  op: RemoteInstallOp,
+) =>
+  invoke<RemoteInstallActionResult>("devices_remote_install_action", {
+    deviceId,
+    op,
+  });
+
+export const devicesRemoteAdoptAction = (
+  deviceId: string,
+  op: RemoteAdoptOp,
+) =>
+  invoke<RemoteAdoptActionResult>("devices_remote_adopt_action", {
     deviceId,
     op,
   });

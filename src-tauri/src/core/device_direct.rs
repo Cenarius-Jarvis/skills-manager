@@ -24,11 +24,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::commands::skills as skill_commands;
+
 use super::audit_log::AuditDraft;
 use super::central_repo;
 use super::companion_suites::{
     self, CompanionSuiteOp, CompanionSuiteStatus, CompanionSuiteUpgradeResult,
 };
+use super::content_hash;
 use super::device_envelope::{self, MessageKind};
 use super::device_executor;
 use super::device_identity;
@@ -40,10 +43,12 @@ use super::devices::{
     self, AgentStateReport, DeviceInstructionRow, DeviceLibraryView, DeviceRow,
     DeviceSkillRecordRow, DeviceStateReport, LibraryReport,
 };
+use super::installer;
 use super::signed_channel::{self, SignedChannelMessage, SignedCommandPayload};
-use super::skill_store::{ScenarioRecord, SkillRecord, SkillStore};
+use super::skill_metadata;
+use super::skill_store::{ScenarioRecord, SkillRecord, SkillStore, SkillTargetRecord};
 use super::ssh_tunnel::{self, SshTunnelManager};
-use super::sync_engine::{self, TargetState};
+use super::sync_engine::{self, ReplacePolicy, SyncMode, TargetState};
 use super::sync_metadata;
 use super::tool_adapters;
 
@@ -62,6 +67,7 @@ const PRESETS_PREFIX: &str = "device.presets.";
 const HERMES_BUNDLED_PREFIX: &str = "device.hermes_bundled.";
 const AVAILABLE_TOOLS_PREFIX: &str = "device.available_tools.";
 const COMPANION_SUITES_PREFIX: &str = "device.companion_suites.";
+const UNREGISTERED_CENTRAL_PREFIX: &str = "device.unregistered_central.";
 const HERMES_DISCOVERY_DISABLED_SETTING: &str = "device.hermes_discovery_disabled";
 const DIRECT_STATE_TRUSTED_PREFIX: &str = "device.direct_state_trusted.";
 const DIRECT_REQUEST_PREFIX: &str = "device.direct-request.v1.";
@@ -359,6 +365,91 @@ pub struct DirectCompanionSuiteResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RemoteInstallOp {
+    InstallSkillsSh {
+        source: String,
+        skill_id: String,
+        #[serde(default)]
+        assign_agent_keys: Vec<String>,
+    },
+    PreviewGit {
+        repo_url: String,
+    },
+    ConfirmGit {
+        repo_url: String,
+        temp_dir: String,
+        items: Vec<skill_commands::SkillInstallItem>,
+        #[serde(default)]
+        assign_agent_keys: Vec<String>,
+    },
+    CancelGitPreview {
+        temp_dir: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedInstallCommandPayload {
+    pub schema: u32,
+    pub target_device: String,
+    pub issued_by: String,
+    pub op: RemoteInstallOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectInstallResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub installed_names: Vec<String>,
+    #[serde(default)]
+    pub assigned: usize,
+    #[serde(default)]
+    pub assign_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<skill_commands::GitPreviewResult>,
+    pub state_snapshot: DirectStateSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RemoteAdoptOp {
+    AdoptAgentSkill {
+        agent_key: String,
+        skill_name: String,
+        #[serde(default)]
+        new_name: Option<String>,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    AdoptCentralSkill {
+        skill_name: String,
+    },
+    AdoptAllUnmanaged,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAdoptCommandPayload {
+    pub schema: u32,
+    pub target_device: String,
+    pub issued_by: String,
+    pub op: RemoteAdoptOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectAdoptResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub adopted: Vec<String>,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    pub state_snapshot: DirectStateSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectStateSnapshot {
     pub schema: u32,
     pub device_id: String,
@@ -380,6 +471,8 @@ pub struct DirectStateSnapshot {
     pub available_tools: Vec<RemoteToolOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub companion_suites: Vec<CompanionSuiteStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unregistered_central_skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,6 +517,11 @@ fn available_tools_key(device_id: &str) -> Result<String> {
 fn companion_suites_key(device_id: &str) -> Result<String> {
     devices::validate_device_id(device_id)?;
     Ok(format!("{COMPANION_SUITES_PREFIX}{device_id}"))
+}
+
+fn unregistered_central_key(device_id: &str) -> Result<String> {
+    devices::validate_device_id(device_id)?;
+    Ok(format!("{UNREGISTERED_CENTRAL_PREFIX}{device_id}"))
 }
 
 fn direct_trusted_key(device_id: &str) -> Result<String> {
@@ -669,6 +767,20 @@ pub fn get_companion_suites(
         return Ok(Vec::new());
     }
     serde_json::from_str(&raw).context("saved companion suites list is invalid JSON")
+}
+
+pub fn get_unregistered_central_skills(
+    store: &SkillStore,
+    device_id: &str,
+) -> Result<Vec<String>> {
+    let key = unregistered_central_key(device_id)?;
+    let Some(raw) = store.get_setting(&key)? else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).context("saved unregistered central skills list is invalid JSON")
 }
 
 // ── Remote-side state collection & HTTP daemon ──
@@ -1732,6 +1844,7 @@ pub fn collect_direct_state_snapshot_with_hermes(
 
     let available_tools = collect_available_tools(store, hermes_discovery_home, &authorized)?;
     let companion_suites = companion_suites::inspect_companion_suites(store).unwrap_or_default();
+    let unregistered_central_skills = collect_unregistered_central_skills(store);
 
     Ok(DirectStateSnapshot {
         schema: DIRECT_PROTOCOL_VERSION,
@@ -1748,7 +1861,674 @@ pub fn collect_direct_state_snapshot_with_hermes(
         hermes_bundled,
         available_tools,
         companion_suites,
+        unregistered_central_skills,
     })
+}
+
+fn has_skill_md(dir: &Path) -> bool {
+    dir.join("SKILL.md").is_file() || dir.join("skill.md").is_file()
+}
+
+fn collect_unregistered_central_skills(store: &SkillStore) -> Vec<String> {
+    let central_dir = central_repo::skills_dir();
+    let Ok(entries) = std::fs::read_dir(&central_dir) else {
+        return Vec::new();
+    };
+    let registered = store.get_all_skills().unwrap_or_default();
+    let registered_names: HashSet<String> = registered.iter().map(|s| s.name.clone()).collect();
+    let registered_paths: HashSet<PathBuf> = registered
+        .iter()
+        .filter_map(|s| std::fs::canonicalize(&s.central_path).ok())
+        .collect();
+
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || registered_names.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if !has_skill_md(&path) {
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&path) {
+            if registered_paths.contains(&canon) {
+                continue;
+            }
+        }
+        out.push(name);
+    }
+    out.sort();
+    out
+}
+
+fn validate_safe_skill_dir_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        bail!("invalid skill directory name {raw:?}");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn find_hermes_nested_skill_entry(
+    dir: &Path,
+    depth: usize,
+    bundled_names: &HashSet<String>,
+    skill_name: &str,
+) -> Result<Option<PathBuf>> {
+    const MAX_DEPTH: usize = 3;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(None),
+    };
+    let mut sorted: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    sorted.sort();
+    for path in sorted {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_link = meta.file_type().is_symlink();
+        let is_dir = if is_link {
+            std::fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+        } else {
+            meta.file_type().is_dir()
+        };
+        if !is_dir {
+            continue;
+        }
+        if has_skill_md(&path) {
+            if bundled_names.contains(name) {
+                continue;
+            }
+            if name == skill_name {
+                return Ok(Some(path));
+            }
+            continue;
+        }
+        if !is_link && depth < MAX_DEPTH {
+            if let Some(found) =
+                find_hermes_nested_skill_entry(&path, depth + 1, bundled_names, skill_name)?
+            {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn locate_agent_skill_entry(
+    agent_key: &str,
+    agent_root: &Path,
+    skill_name: &str,
+) -> Result<PathBuf> {
+    let direct = agent_root.join(skill_name);
+    if std::fs::symlink_metadata(&direct).is_ok() && has_skill_md(&direct) {
+        return Ok(direct);
+    }
+    if device_executor::is_hermes_instance_key(agent_key) {
+        let bundled = device_executor::read_hermes_bundled_manifest(agent_root)?;
+        if let Some(found) = find_hermes_nested_skill_entry(agent_root, 0, &bundled, skill_name)? {
+            return Ok(found);
+        }
+    }
+    bail!(
+        "skill {:?} not found under agent {:?} ({})",
+        skill_name,
+        agent_key,
+        agent_root.display()
+    )
+}
+
+fn adopt_agent_skill_on_daemon(
+    store: &SkillStore,
+    agent_key: &str,
+    agent_root: &Path,
+    skill_name: &str,
+    new_name: Option<&str>,
+    overwrite: bool,
+) -> Result<String> {
+    let valid_name = validate_safe_skill_dir_name(skill_name)?;
+    let entry_path = locate_agent_skill_entry(agent_key, agent_root, &valid_name)?;
+    let entry_meta = std::fs::symlink_metadata(&entry_path)
+        .with_context(|| format!("failed to inspect {}", entry_path.display()))?;
+    let central_skills_dir = central_repo::skills_dir();
+    std::fs::create_dir_all(&central_skills_dir).with_context(|| {
+        format!(
+            "failed to create central skills directory {}",
+            central_skills_dir.display()
+        )
+    })?;
+    let central_skills_canon = std::fs::canonicalize(&central_skills_dir)?;
+    let resolved_source = std::fs::canonicalize(&entry_path)
+        .with_context(|| format!("failed to resolve {}", entry_path.display()))?;
+    if !resolved_source.is_dir() || !has_skill_md(&resolved_source) {
+        bail!("{} does not contain a valid SKILL.md", entry_path.display());
+    }
+
+    let already_links_central = entry_meta.file_type().is_symlink()
+        && resolved_source.starts_with(&central_skills_canon);
+
+    if already_links_central {
+        let central_dest = resolved_source.clone();
+        let final_name = central_dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| valid_name.clone());
+        let meta = skill_metadata::parse_skill_md(&central_dest);
+        let hash = content_hash::hash_directory(&central_dest)?;
+        let central_path_str = central_dest.to_string_lossy().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        sync_metadata::with_repo_lock("adopt agent skill", || {
+            let skill_id = if let Some(existing) =
+                store.get_skill_by_central_path(&central_path_str)?
+            {
+                existing.id
+            } else {
+                let id = uuid::Uuid::new_v4().to_string();
+                store.insert_skill(&SkillRecord {
+                    id: id.clone(),
+                    name: final_name.clone(),
+                    description: meta.description.clone(),
+                    source_type: "local".to_string(),
+                    source_ref: Some(entry_path.to_string_lossy().to_string()),
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: central_path_str.clone(),
+                    content_hash: Some(hash.clone()),
+                    enabled: true,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: Some(now_ms),
+                    last_check_error: None,
+                })?;
+                id
+            };
+            store.replace_skill_target(&SkillTargetRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                skill_id: skill_id.clone(),
+                tool: agent_key.to_string(),
+                target_path: entry_path.to_string_lossy().to_string(),
+                mode: SyncMode::Symlink.as_str().to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(now_ms),
+                last_error: None,
+                source_hash: Some(hash.clone()),
+            })?;
+            sync_metadata::write_all_from_db_unlocked(store)?;
+            store.log_audit(
+                AuditDraft::new("adopt_remote")
+                    .skill(skill_id, final_name.clone())
+                    .tool(agent_key.to_string())
+                    .ok(),
+            );
+            Ok(())
+        })?;
+        return Ok(final_name);
+    }
+
+    let raw_target = new_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(valid_name.as_str());
+    let target_name = skill_metadata::sanitize_skill_name(raw_target)
+        .ok_or_else(|| anyhow::anyhow!("invalid target skill name {raw_target:?}"))?;
+    let central_dest = central_skills_dir.join(&target_name);
+    let source_hash = content_hash::hash_directory(&resolved_source)?;
+    let link_path = agent_root.join(&target_name);
+
+    sync_metadata::with_repo_lock("adopt agent skill", || {
+        if central_dest.exists() {
+            let existing_hash = content_hash::hash_directory(&central_dest)?;
+            if existing_hash != source_hash {
+                if !overwrite {
+                    bail!(
+                        "central library already contains skill {:?} with different content",
+                        target_name
+                    );
+                }
+                installer::install_skill_dir_to_destination(
+                    &resolved_source,
+                    &target_name,
+                    &central_dest,
+                )?;
+            }
+        } else {
+            installer::install_skill_dir_to_destination(
+                &resolved_source,
+                &target_name,
+                &central_dest,
+            )?;
+        }
+
+        let meta = skill_metadata::parse_skill_md(&central_dest);
+        let final_hash = content_hash::hash_directory(&central_dest)?;
+        let central_path_str = central_dest.to_string_lossy().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let skill_id = if let Some(mut existing) =
+            store.get_skill_by_central_path(&central_path_str)?
+        {
+            existing.name = target_name.clone();
+            if meta.description.is_some() {
+                existing.description = meta.description.clone();
+            }
+            existing.content_hash = Some(final_hash.clone());
+            existing.updated_at = now_ms;
+            store.upsert_skill(&existing)?;
+            existing.id
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            store.insert_skill(&SkillRecord {
+                id: id.clone(),
+                name: target_name.clone(),
+                description: meta.description.clone(),
+                source_type: "import".to_string(),
+                source_ref: Some(entry_path.to_string_lossy().to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: central_path_str.clone(),
+                content_hash: Some(final_hash.clone()),
+                enabled: true,
+                created_at: now_ms,
+                updated_at: now_ms,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: Some(now_ms),
+                last_check_error: None,
+            })?;
+            id
+        };
+
+        // Atomically replace the agent directory/link with a symlink pointing to central.
+        let actual_mode = if entry_path == link_path {
+            if entry_meta.file_type().is_symlink() {
+                sync_engine::sync_skill(
+                    &central_dest,
+                    &link_path,
+                    SyncMode::Symlink,
+                    ReplacePolicy::UserConfirmed,
+                )?
+            } else {
+                let parent = entry_path
+                    .parent()
+                    .context("skill entry path has no parent directory")?;
+                let backup_path =
+                    parent.join(format!(".sm-adopt-bak-{}", uuid::Uuid::new_v4().simple()));
+                std::fs::rename(&entry_path, &backup_path).with_context(|| {
+                    format!(
+                        "failed to stage {} before symlink swap",
+                        entry_path.display()
+                    )
+                })?;
+                match sync_engine::sync_skill(
+                    &central_dest,
+                    &link_path,
+                    SyncMode::Symlink,
+                    ReplacePolicy::NoClobber,
+                ) {
+                    Ok(mode) => {
+                        let _ = std::fs::remove_dir_all(&backup_path);
+                        mode
+                    }
+                    Err(err) => {
+                        let _ = std::fs::rename(&backup_path, &entry_path);
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            // Nested Hermes subfolder or renamed target: create canonical top-level symlink,
+            // then remove the old entry only after the symlink is in place.
+            let mode = sync_engine::sync_skill(
+                &central_dest,
+                &link_path,
+                SyncMode::Symlink,
+                ReplacePolicy::NoClobber,
+            )?;
+            if entry_meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&entry_path)
+                    .or_else(|_| std::fs::remove_dir(&entry_path));
+            } else {
+                let _ = std::fs::remove_dir_all(&entry_path);
+            }
+            mode
+        };
+
+        store.replace_skill_target(&SkillTargetRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            skill_id: skill_id.clone(),
+            tool: agent_key.to_string(),
+            target_path: link_path.to_string_lossy().to_string(),
+            mode: actual_mode.as_str().to_string(),
+            status: "ok".to_string(),
+            synced_at: Some(now_ms),
+            last_error: None,
+            source_hash: Some(final_hash.clone()),
+        })?;
+        sync_metadata::write_all_from_db_unlocked(store)?;
+        store.log_audit(
+            AuditDraft::new("adopt_remote")
+                .skill(skill_id, target_name.clone())
+                .tool(agent_key.to_string())
+                .ok(),
+        );
+        Ok(())
+    })?;
+
+    Ok(target_name)
+}
+
+fn adopt_central_skill_on_daemon(store: &SkillStore, skill_name: &str) -> Result<String> {
+    let valid_name = validate_safe_skill_dir_name(skill_name)?;
+    let central_dest = central_repo::skills_dir().join(&valid_name);
+    if !central_dest.is_dir() || !has_skill_md(&central_dest) {
+        bail!(
+            "central skill directory {} is missing or has no SKILL.md",
+            central_dest.display()
+        );
+    }
+    let meta = skill_metadata::parse_skill_md(&central_dest);
+    let hash = content_hash::hash_directory(&central_dest)?;
+    let central_path_str = central_dest.to_string_lossy().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    sync_metadata::with_repo_lock("adopt central skill", || {
+        if store
+            .get_skill_by_central_path(&central_path_str)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        store.insert_skill(&SkillRecord {
+            id: id.clone(),
+            name: valid_name.clone(),
+            description: meta.description.clone(),
+            source_type: "local".to_string(),
+            source_ref: Some(central_path_str.clone()),
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: central_path_str.clone(),
+            content_hash: Some(hash.clone()),
+            enabled: true,
+            created_at: now_ms,
+            updated_at: now_ms,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: Some(now_ms),
+            last_check_error: None,
+        })?;
+        sync_metadata::write_all_from_db_unlocked(store)?;
+        store.log_audit(
+            AuditDraft::new("adopt_central")
+                .skill(id, valid_name.clone())
+                .ok(),
+        );
+        Ok(())
+    })?;
+
+    Ok(valid_name)
+}
+
+struct AdoptOutcome {
+    adopted: Vec<String>,
+    skipped: Vec<String>,
+    errors: Vec<String>,
+}
+
+fn execute_adopt_op_on_daemon(
+    store: &SkillStore,
+    allowed_roots: &[PathBuf],
+    hermes_discovery_home: Option<&Path>,
+    op: RemoteAdoptOp,
+) -> Result<AdoptOutcome> {
+    match op {
+        RemoteAdoptOp::AdoptAgentSkill {
+            agent_key,
+            skill_name,
+            new_name,
+            overwrite,
+        } => {
+            devices::validate_agent_key(&agent_key)?;
+            let extra_agent_roots = collect_hermes_extra_roots(store, hermes_discovery_home);
+            let root = device_signed_executor::resolve_authorized_agent_root(
+                store,
+                &agent_key,
+                &extra_agent_roots,
+            )?
+            .with_context(|| format!("agent {agent_key:?} is not authorized on this device"))?;
+            let adopted_name = adopt_agent_skill_on_daemon(
+                store,
+                &agent_key,
+                &root,
+                &skill_name,
+                new_name.as_deref(),
+                overwrite,
+            )?;
+            Ok(AdoptOutcome {
+                adopted: vec![adopted_name],
+                skipped: Vec::new(),
+                errors: Vec::new(),
+            })
+        }
+        RemoteAdoptOp::AdoptCentralSkill { skill_name } => {
+            let adopted_name = adopt_central_skill_on_daemon(store, &skill_name)?;
+            Ok(AdoptOutcome {
+                adopted: vec![adopted_name],
+                skipped: Vec::new(),
+                errors: Vec::new(),
+            })
+        }
+        RemoteAdoptOp::AdoptAllUnmanaged => {
+            let snapshot = collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            )?;
+            let library_names: HashSet<String> = snapshot
+                .library
+                .skills
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            let extra_agent_roots = collect_hermes_extra_roots(store, hermes_discovery_home);
+            let mut adopted = Vec::new();
+            let mut skipped = Vec::new();
+            let mut errors = Vec::new();
+
+            for central_name in &snapshot.unregistered_central_skills {
+                match adopt_central_skill_on_daemon(store, central_name) {
+                    Ok(name) => adopted.push(name),
+                    Err(err) => errors.push(format!("central/{central_name}: {err:#}")),
+                }
+            }
+
+            for agent in &snapshot.state.agents {
+                let Some(root) = device_signed_executor::resolve_authorized_agent_root(
+                    store,
+                    &agent.key,
+                    &extra_agent_roots,
+                )?
+                else {
+                    continue;
+                };
+                for skill in &agent.skills {
+                    if library_names.contains(&skill.name) {
+                        continue;
+                    }
+                    match adopt_agent_skill_on_daemon(
+                        store,
+                        &agent.key,
+                        &root,
+                        &skill.name,
+                        None,
+                        false,
+                    ) {
+                        Ok(name) => {
+                            if !adopted.contains(&name) {
+                                adopted.push(name);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            if msg.contains("different content") {
+                                skipped.push(format!("{}/{}", agent.key, skill.name));
+                            }
+                            errors.push(format!("{}/{}: {msg}", agent.key, skill.name));
+                        }
+                    }
+                }
+            }
+
+            Ok(AdoptOutcome {
+                adopted,
+                skipped,
+                errors,
+            })
+        }
+    }
+}
+
+struct InstallOutcome {
+    installed_names: Vec<String>,
+    assigned: usize,
+    assign_errors: Vec<String>,
+    preview: Option<skill_commands::GitPreviewResult>,
+}
+
+fn assign_installed_skills_to_agents(
+    store: &SkillStore,
+    hermes_discovery_home: Option<&Path>,
+    skill_names: &[String],
+    assign_agent_keys: &[String],
+) -> Result<(usize, Vec<String>)> {
+    if assign_agent_keys.is_empty() || skill_names.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let agents = dedup_agent_keys(assign_agent_keys)?;
+    let extra_agent_roots = collect_hermes_extra_roots(store, hermes_discovery_home);
+    let mut assigned = 0usize;
+    let mut errors = Vec::new();
+    for agent_key in &agents {
+        for skill_name in skill_names {
+            match device_signed_executor::link_local_skill_for_agent(
+                store,
+                agent_key,
+                skill_name,
+                &extra_agent_roots,
+            ) {
+                Ok(_) => assigned += 1,
+                Err(err) => errors.push(format!("{agent_key}/{skill_name}: {err:#}")),
+            }
+        }
+    }
+    Ok((assigned, errors))
+}
+
+fn execute_install_op_on_daemon(
+    store: &SkillStore,
+    hermes_discovery_home: Option<&Path>,
+    op: RemoteInstallOp,
+) -> Result<InstallOutcome> {
+    match op {
+        RemoteInstallOp::InstallSkillsSh {
+            source,
+            skill_id,
+            assign_agent_keys,
+        } => {
+            let (_id, skill_name) =
+                skill_commands::install_from_skillssh_headless(store, &source, &skill_id)
+                    .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+            let installed_names = vec![skill_name];
+            let (assigned, assign_errors) = assign_installed_skills_to_agents(
+                store,
+                hermes_discovery_home,
+                &installed_names,
+                &assign_agent_keys,
+            )?;
+            Ok(InstallOutcome {
+                installed_names,
+                assigned,
+                assign_errors,
+                preview: None,
+            })
+        }
+        RemoteInstallOp::PreviewGit { repo_url } => {
+            let preview = skill_commands::preview_git_install_headless(store, &repo_url)
+                .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+            Ok(InstallOutcome {
+                installed_names: Vec::new(),
+                assigned: 0,
+                assign_errors: Vec::new(),
+                preview: Some(preview),
+            })
+        }
+        RemoteInstallOp::ConfirmGit {
+            repo_url,
+            temp_dir,
+            items,
+            assign_agent_keys,
+        } => {
+            let installed_names =
+                skill_commands::confirm_git_install_headless(store, &repo_url, &temp_dir, &items)
+                    .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+            let (assigned, assign_errors) = assign_installed_skills_to_agents(
+                store,
+                hermes_discovery_home,
+                &installed_names,
+                &assign_agent_keys,
+            )?;
+            Ok(InstallOutcome {
+                installed_names,
+                assigned,
+                assign_errors,
+                preview: None,
+            })
+        }
+        RemoteInstallOp::CancelGitPreview { temp_dir } => {
+            skill_commands::cancel_git_preview_headless(&temp_dir);
+            Ok(InstallOutcome {
+                installed_names: Vec::new(),
+                assigned: 0,
+                assign_errors: Vec::new(),
+                preview: None,
+            })
+        }
+    }
 }
 
 fn collect_health_response(store: &SkillStore) -> Result<DirectHealthResponse> {
@@ -2794,6 +3574,106 @@ fn handle_daemon_connection(
             };
             write_json_response(&mut stream, 200, &resp);
         }
+        ("POST", "/v1/install") => {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(HTTP_COMPANION_TIMEOUT_SECS)));
+            let Some(payload) = verify_signed_control_request::<SignedInstallCommandPayload>(
+                &mut stream,
+                &mut reader,
+                &headers,
+                store,
+                "remote install command",
+                |p| (p.schema, &p.issued_by, &p.target_device),
+            ) else {
+                return;
+            };
+            let outcome = match execute_install_op_on_daemon(
+                store,
+                hermes_discovery_home,
+                payload.op,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    write_error_response(&mut stream, 400, format!("{err:#}"));
+                    return;
+                }
+            };
+            let state_snapshot = match collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            ) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    write_error_response(
+                        &mut stream,
+                        500,
+                        format!(
+                            "remote install succeeded, but collecting updated state failed: {err:#}"
+                        ),
+                    );
+                    return;
+                }
+            };
+            let resp = DirectInstallResponse {
+                ok: true,
+                installed_names: outcome.installed_names,
+                assigned: outcome.assigned,
+                assign_errors: outcome.assign_errors,
+                preview: outcome.preview,
+                state_snapshot,
+            };
+            write_json_response(&mut stream, 200, &resp);
+        }
+        ("POST", "/v1/adopt") => {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(HTTP_COMMAND_TIMEOUT_SECS)));
+            let Some(payload) = verify_signed_control_request::<SignedAdoptCommandPayload>(
+                &mut stream,
+                &mut reader,
+                &headers,
+                store,
+                "remote adopt command",
+                |p| (p.schema, &p.issued_by, &p.target_device),
+            ) else {
+                return;
+            };
+            let outcome = match execute_adopt_op_on_daemon(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+                payload.op,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    write_error_response(&mut stream, 400, format!("{err:#}"));
+                    return;
+                }
+            };
+            let state_snapshot = match collect_direct_state_snapshot_with_hermes(
+                store,
+                allowed_roots,
+                hermes_discovery_home,
+            ) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    write_error_response(
+                        &mut stream,
+                        500,
+                        format!(
+                            "remote adopt succeeded, but collecting updated state failed: {err:#}"
+                        ),
+                    );
+                    return;
+                }
+            };
+            let resp = DirectAdoptResponse {
+                ok: true,
+                adopted: outcome.adopted,
+                skipped: outcome.skipped,
+                errors: outcome.errors,
+                state_snapshot,
+            };
+            write_json_response(&mut stream, 200, &resp);
+        }
         _ => write_error_response(&mut stream, 404, "not found"),
     }
 }
@@ -3182,6 +4062,10 @@ pub fn import_direct_snapshot(store: &SkillStore, snapshot: &DirectStateSnapshot
     store.set_setting(
         &companion_suites_key(&snapshot.device_id)?,
         &serde_json::to_string(&snapshot.companion_suites)?,
+    )?;
+    store.set_setting(
+        &unregistered_central_key(&snapshot.device_id)?,
+        &serde_json::to_string(&snapshot.unregistered_central_skills)?,
     )?;
     Ok(())
 }
@@ -3584,6 +4468,95 @@ pub fn send_direct_companion_suite_op(
         "/v1/companion-suites",
         &message,
         HTTP_COMPANION_TIMEOUT_SECS,
+    )?;
+    if response.state_snapshot.device_id != device_id {
+        bail!(
+            "remote device reported id {:?}, expected {:?}",
+            response.state_snapshot.device_id,
+            device_id
+        );
+    }
+    import_direct_snapshot(store, &response.state_snapshot)?;
+    Ok(response)
+}
+
+pub fn send_direct_install_op(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    op: RemoteInstallOp,
+) -> Result<DirectInstallResponse> {
+    devices::validate_device_id(device_id)?;
+    let config = get_direct_config(store, device_id)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("direct connection is disabled for {device_id}");
+    }
+    let identity = device_identity::ensure_identity(store)?;
+    let payload = SignedInstallCommandPayload {
+        schema: DIRECT_PROTOCOL_VERSION,
+        target_device: device_id.trim().to_string(),
+        issued_by: identity.device_id.clone(),
+        op,
+    };
+    let message = sign_control_message(&identity, &payload)?;
+
+    let response: DirectInstallResponse = send_json_post_with_timeout(
+        tunnels,
+        device_id,
+        &config,
+        "/v1/install",
+        &message,
+        HTTP_COMPANION_TIMEOUT_SECS,
+    )?;
+    if response.state_snapshot.device_id != device_id {
+        bail!(
+            "remote device reported id {:?}, expected {:?}",
+            response.state_snapshot.device_id,
+            device_id
+        );
+    }
+    import_direct_snapshot(store, &response.state_snapshot)?;
+    Ok(response)
+}
+
+pub fn send_direct_adopt_op(
+    store: &SkillStore,
+    tunnels: &SshTunnelManager,
+    device_id: &str,
+    op: RemoteAdoptOp,
+) -> Result<DirectAdoptResponse> {
+    devices::validate_device_id(device_id)?;
+    if let RemoteAdoptOp::AdoptAgentSkill {
+        ref agent_key,
+        ref skill_name,
+        ..
+    } = op
+    {
+        devices::validate_agent_key(agent_key)?;
+        validate_safe_skill_dir_name(skill_name)?;
+    } else if let RemoteAdoptOp::AdoptCentralSkill { ref skill_name } = op {
+        validate_safe_skill_dir_name(skill_name)?;
+    }
+    let config = get_direct_config(store, device_id)?;
+    if config.mode == DirectTransportMode::Disabled {
+        bail!("direct connection is disabled for {device_id}");
+    }
+    let identity = device_identity::ensure_identity(store)?;
+    let payload = SignedAdoptCommandPayload {
+        schema: DIRECT_PROTOCOL_VERSION,
+        target_device: device_id.trim().to_string(),
+        issued_by: identity.device_id.clone(),
+        op,
+    };
+    let message = sign_control_message(&identity, &payload)?;
+
+    let response: DirectAdoptResponse = send_json_post_with_timeout(
+        tunnels,
+        device_id,
+        &config,
+        "/v1/adopt",
+        &message,
+        HTTP_COMMAND_TIMEOUT_SECS,
     )?;
     if response.state_snapshot.device_id != device_id {
         bail!(
@@ -5171,6 +6144,16 @@ skills:\r
         let addr = rx.recv().unwrap();
 
         let tunnels = SshTunnelManager::new();
+        manager_store
+            .upsert_device(&DeviceRow {
+                id: "dev-remote-cs".into(),
+                name: "Remote-CS".into(),
+                platform: Some("linux".into()),
+                created_at: 1,
+                last_seen_at: None,
+                last_state_commit: None,
+            })
+            .unwrap();
         save_direct_config(
             &manager_store,
             &tunnels,
@@ -5233,6 +6216,211 @@ skills:\r
         )
         .unwrap_err();
         assert!(err.to_string().contains("400"));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn direct_adopt_agent_created_skill_converts_to_symlink_and_registers_central() {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let manager_dir = tempfile::tempdir().unwrap();
+        let _guard = OverrideGuard::set(remote_dir.path());
+        let remote_store = SkillStore::new(&remote_dir.path().join("remote.db")).unwrap();
+        let manager_store = SkillStore::new(&manager_dir.path().join("manager.db")).unwrap();
+
+        let hermes_home = remote_dir.path().join("hermes-home");
+        let ppt_skills = hermes_home.join("profiles").join("ppt-maker").join("skills");
+        let codex_root = remote_dir.path().join("codex-skills");
+        std::fs::create_dir_all(&ppt_skills).unwrap();
+        std::fs::create_dir_all(&codex_root).unwrap();
+
+        // 1. Agent creates a brand-new real skill folder inside its own skills directory.
+        let agent_skill = ppt_skills.join("agent-made-skill");
+        std::fs::create_dir_all(&agent_skill).unwrap();
+        std::fs::write(
+            agent_skill.join("SKILL.md"),
+            "---\nname: agent-made-skill\ndescription: Created by ppt-maker agent\n---\n# Body\n",
+        )
+        .unwrap();
+
+        // 2. Another skill folder placed directly inside central library without a DB row.
+        let central_orphan = central_repo::skills_dir().join("central-orphan");
+        std::fs::create_dir_all(&central_orphan).unwrap();
+        std::fs::write(
+            central_orphan.join("SKILL.md"),
+            "---\nname: central-orphan\ndescription: Dropped directly into central\n---\n",
+        )
+        .unwrap();
+
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-remote-adopt")
+            .unwrap();
+        remote_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_NAME, "Remote-Adopt")
+            .unwrap();
+        remote_store
+            .set_setting(
+                &format!("{AGENT_AUTH_PREFIX}codex"),
+                &codex_root.to_string_lossy(),
+            )
+            .unwrap();
+        manager_store
+            .set_setting(devices::SETTING_DEVICE_LOCAL_ID, "dev-mgr-adopt")
+            .unwrap();
+        manager_store
+            .upsert_device(&DeviceRow {
+                id: "dev-remote-adopt".into(),
+                name: "Remote-Adopt".into(),
+                platform: Some("linux".into()),
+                created_at: 1,
+                last_seen_at: None,
+                last_state_commit: None,
+            })
+            .unwrap();
+
+        let manager_identity = device_identity::ensure_identity(&manager_store).unwrap();
+        let _remote_identity = device_identity::ensure_identity(&remote_store).unwrap();
+        let manager_manifest = manager_identity
+            .pairing_manifest(&[MessageKind::Command])
+            .unwrap();
+        device_identity::approve_pairing_manifest(
+            &remote_store,
+            &serde_json::to_string(&manager_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let remote_store_srv = SkillStore::new(&remote_dir.path().join("remote.db")).unwrap();
+        let hermes_home_srv = hermes_home.clone();
+        let srv_handle = std::thread::spawn(move || {
+            serve_daemon_with_stop_and_options(
+                &remote_store_srv,
+                "127.0.0.1:0",
+                &DaemonOptions {
+                    hermes_discovery_home: Some(hermes_home_srv),
+                    ..DaemonOptions::default()
+                },
+                Some(&stop_srv),
+                Some(tx),
+            )
+            .unwrap();
+        });
+        let addr = rx.recv().unwrap();
+
+        let tunnels = SshTunnelManager::new();
+        save_direct_config(
+            &manager_store,
+            &tunnels,
+            "dev-remote-adopt",
+            DirectConnectionConfigInput {
+                mode: DirectTransportMode::Http,
+                ssh_host: None,
+                ssh_port: None,
+                remote_port: addr.port(),
+                base_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+                bearer_token: None,
+                clear_token: false,
+                insecure_skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+
+        // Initial snapshot detects the unmanaged agent skill and the unregistered central skill.
+        let snap = refresh_device_direct(&manager_store, &tunnels, "dev-remote-adopt").unwrap();
+        assert!(snap.library.skills.is_empty());
+        assert_eq!(snap.unregistered_central_skills, vec!["central-orphan".to_string()]);
+        let ppt_state = snap
+            .state
+            .agents
+            .iter()
+            .find(|a| a.key == "hermes-ppt-maker")
+            .expect("hermes-ppt-maker discovered");
+        assert!(ppt_state.skills.iter().any(|s| s.name == "agent-made-skill"));
+
+        // Adopt agent-created skill into central library.
+        let adopt_res = send_direct_adopt_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-adopt",
+            RemoteAdoptOp::AdoptAgentSkill {
+                agent_key: "hermes-ppt-maker".into(),
+                skill_name: "agent-made-skill".into(),
+                new_name: None,
+                overwrite: false,
+            },
+        )
+        .unwrap();
+        assert!(adopt_res.ok);
+        assert_eq!(adopt_res.adopted, vec!["agent-made-skill".to_string()]);
+        assert!(central_repo::skills_dir()
+            .join("agent-made-skill")
+            .join("SKILL.md")
+            .is_file());
+        assert!(adopt_res
+            .state_snapshot
+            .library
+            .skills
+            .iter()
+            .any(|s| s.name == "agent-made-skill"));
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(&agent_skill)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Now the adopted skill can immediately be assigned to another agent (codex).
+        let link_row = execute_direct_command(
+            &manager_store,
+            &tunnels,
+            "dev-remote-adopt",
+            "link-local",
+            None,
+            None,
+            None,
+            Some("agent-made-skill"),
+            "codex",
+            None,
+        )
+        .unwrap();
+        assert_eq!(link_row.state, devices::TASK_STATE_SUCCESS);
+        assert!(codex_root.join("agent-made-skill").join("SKILL.md").exists());
+
+        // Adopt the unregistered central folder as well.
+        let central_res = send_direct_adopt_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-adopt",
+            RemoteAdoptOp::AdoptCentralSkill {
+                skill_name: "central-orphan".into(),
+            },
+        )
+        .unwrap();
+        assert!(central_res.ok);
+        assert!(central_res.state_snapshot.unregistered_central_skills.is_empty());
+        assert!(central_res
+            .state_snapshot
+            .library
+            .skills
+            .iter()
+            .any(|s| s.name == "central-orphan"));
+
+        // Invalid skills.sh input on POST /v1/install is rejected with 400.
+        let install_err = send_direct_install_op(
+            &manager_store,
+            &tunnels,
+            "dev-remote-adopt",
+            RemoteInstallOp::InstallSkillsSh {
+                source: "../escape".into(),
+                skill_id: "bad".into(),
+                assign_agent_keys: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(install_err.to_string().contains("400"));
 
         stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);

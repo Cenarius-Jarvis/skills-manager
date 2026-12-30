@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import {
   Check,
   ChevronRight,
+  FolderInput,
   Globe,
   Info,
   LayoutGrid,
@@ -12,6 +13,7 @@ import {
   Loader2,
   Lock,
   Monitor,
+  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -84,13 +86,14 @@ export function RemoteAgentWorkspace({
 
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [search, setSearch] = useState("");
-  const [filterTab, setFilterTab] = useState<FilterTab>("all");
+  const [filterTab, setFilterTab] = useState<FilterTab>("assigned");
   const [activeTrack, setActiveTrack] = useState<SkillTrack>("my");
   const [bundledSearch, setBundledSearch] = useState("");
   const [bundledStatusFilter, setBundledStatusFilter] =
     useState<BundledStatusFilter>("all");
   const [bundledCategory, setBundledCategory] = useState<string>("all");
   const [busySkill, setBusySkill] = useState<string | null>(null);
+  const [adoptingSkill, setAdoptingSkill] = useState<string | null>(null);
   const [busyBundledSkill, setBusyBundledSkill] = useState<string | null>(null);
   const [busyPresetId, setBusyPresetId] = useState<string | null>(null);
   const [harnessModalOpen, setHarnessModalOpen] = useState(false);
@@ -107,7 +110,7 @@ export function RemoteAgentWorkspace({
   useEffect(() => {
     setActiveTrack("my");
     setSearch("");
-    setFilterTab("all");
+    setFilterTab("assigned");
     setBundledSearch("");
     setBundledStatusFilter("all");
     setBundledCategory("all");
@@ -176,13 +179,23 @@ export function RemoteAgentWorkspace({
 
   const mySkillItems = useMemo<RemoteMySkillItem[]>(() => {
     const libraryNameSet = new Set(librarySkills.map((s) => s.name));
-    const items: RemoteMySkillItem[] = librarySkills.map((skill) => ({
-      id: skill.id,
-      name: skill.name,
-      enabled: skill.enabled,
-      inLibrary: true,
-      assigned: deployedSet.has(skill.name),
-    }));
+    const items: RemoteMySkillItem[] = [];
+    for (const skill of librarySkills) {
+      const assigned = deployedSet.has(skill.name);
+      // Hermes sub-agents (default + profiles) hide skills that are already
+      // enabled in global Hermes shared-skills unless this sub-agent itself
+      // also has a duplicate deployment on disk.
+      if (isSelectedHermesInstance && hermesSharedSkillSet.has(skill.name) && !assigned) {
+        continue;
+      }
+      items.push({
+        id: skill.id,
+        name: skill.name,
+        enabled: skill.enabled,
+        inLibrary: true,
+        assigned,
+      });
+    }
     for (const skillName of selectedAgent?.deployedSkills ?? []) {
       if (!libraryNameSet.has(skillName)) {
         items.push({
@@ -196,7 +209,13 @@ export function RemoteAgentWorkspace({
     }
     items.sort((a, b) => a.name.localeCompare(b.name));
     return items;
-  }, [librarySkills, deployedSet, selectedAgent]);
+  }, [
+    librarySkills,
+    deployedSet,
+    selectedAgent,
+    isSelectedHermesInstance,
+    hermesSharedSkillSet,
+  ]);
 
   const counts = useMemo(() => {
     let assigned = 0;
@@ -320,6 +339,28 @@ export function RemoteAgentWorkspace({
       toast.error(errorMessage(err));
     } finally {
       setBusySkill(null);
+    }
+  };
+
+  const handleAdoptLocalSkill = async (skillName: string) => {
+    if (!selectedAgent || !isDirect) return;
+    setAdoptingSkill(skillName);
+    try {
+      const result = await api.devicesRemoteAdoptAction(device.id, {
+        op: "adopt_agent_skill",
+        agent_key: selectedAgent.key,
+        skill_name: skillName,
+      });
+      onPageUpdated(result.page);
+      toast.success(
+        t("devices.adopt.adoptedSingle", {
+          skill: skillName,
+        })
+      );
+    } catch (err) {
+      toast.error(getErrorMessage(err, t("common.error")));
+    } finally {
+      setAdoptingSkill(null);
     }
   };
 
@@ -932,30 +973,43 @@ export function RemoteAgentWorkspace({
             )}
 
             {/* Filter pills */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { key: "all", label: t("devices.filterAll"), count: counts.all },
-                  { key: "assigned", label: t("devices.assigned"), count: counts.assigned },
-                  { key: "unassigned", label: t("devices.unassigned"), count: counts.unassigned },
-                ] as const
-              ).map((tab) => (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: "assigned", label: t("devices.assigned"), count: counts.assigned },
+                    { key: "unassigned", label: t("devices.unassigned"), count: counts.unassigned },
+                    { key: "all", label: t("devices.filterAll"), count: counts.all },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    data-testid={`remote-agent-filter-${tab.key}`}
+                    onClick={() => setFilterTab(tab.key)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium transition-colors",
+                      filterTab === tab.key
+                        ? "bg-accent text-white dark:bg-accent dark:text-white"
+                        : "bg-surface-hover text-muted hover:text-secondary"
+                    )}
+                  >
+                    <span>{tab.label}</span>
+                    <span className="tabular-nums opacity-80">{tab.count}</span>
+                  </button>
+                ))}
+              </div>
+              {counts.unassigned > 0 && filterTab === "assigned" && (
                 <button
-                  key={tab.key}
                   type="button"
-                  data-testid={`remote-agent-filter-${tab.key}`}
-                  onClick={() => setFilterTab(tab.key)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium transition-colors",
-                    filterTab === tab.key
-                      ? "bg-accent text-white dark:bg-accent dark:text-white"
-                      : "bg-surface-hover text-muted hover:text-secondary"
-                  )}
+                  data-testid="remote-agent-add-from-library"
+                  onClick={() => setFilterTab("unassigned")}
+                  className="app-button-secondary inline-flex items-center gap-1 text-[12px]"
                 >
-                  <span>{tab.label}</span>
-                  <span className="tabular-nums opacity-80">{tab.count}</span>
+                  <Plus className="h-3.5 w-3.5" />
+                  {t("globalWorkspace.addSkill")}
                 </button>
-              ))}
+              )}
             </div>
           </>
         ) : (
@@ -1246,17 +1300,35 @@ export function RemoteAgentWorkspace({
         </div>
       ) : filteredSkills.length === 0 ? (
         <div className="app-panel flex flex-col items-center justify-center py-12 text-center">
-          <p className="text-[13px] text-muted">{t("mySkills.noMatch")}</p>
-          <button
-            type="button"
-            onClick={() => {
-              setSearch("");
-              setFilterTab("all");
-            }}
-            className="app-button-secondary mt-3"
-          >
-            {t("mySkills.clearFilters")}
-          </button>
+          <p className="text-[13px] text-muted">
+            {filterTab === "assigned" && !search.trim()
+              ? t("globalWorkspace.localSkills.empty")
+              : t("mySkills.noMatch")}
+          </p>
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+            {filterTab === "assigned" && !search.trim() && counts.unassigned > 0 ? (
+              <button
+                type="button"
+                data-testid="remote-agent-empty-add"
+                onClick={() => setFilterTab("unassigned")}
+                className="app-button-primary inline-flex items-center gap-1.5"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {t("globalWorkspace.addSkill")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch("");
+                  setFilterTab("all");
+                }}
+                className="app-button-secondary"
+              >
+                {t("mySkills.clearFilters")}
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div
@@ -1269,9 +1341,9 @@ export function RemoteAgentWorkspace({
         >
           {filteredSkills.map((skill) => {
             const isAssigned = skill.assigned;
-            const isSharedGlobally = hermesSharedSkillSet.has(skill.name);
             const desc = descriptions[skill.name] ?? "";
             const isBusy = busySkill === skill.name;
+            const isAdopting = adoptingSkill === skill.name;
             const isLocalOnly = !skill.inLibrary;
             const exitPhase = mySkillExit.getPhase(skill.name);
 
@@ -1292,9 +1364,7 @@ export function RemoteAgentWorkspace({
                         "h-2 w-2 shrink-0 rounded-full",
                         isAssigned
                           ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
-                          : isSharedGlobally
-                            ? "bg-sky-500/80"
-                            : "bg-surface-active"
+                          : "bg-surface-active"
                       )}
                     />
                     <span className="truncate text-[14px] font-semibold text-primary">
@@ -1317,42 +1387,51 @@ export function RemoteAgentWorkspace({
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2.5">
-                    {isSharedGlobally && (
-                      <span
-                        data-testid={`remote-agent-shared-badge-${skill.name}`}
-                        title={t("devices.sharedGloballyHint")}
-                        className="rounded-full bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                    {isLocalOnly && isDirect ? (
+                      <button
+                        type="button"
+                        data-testid={`remote-agent-adopt-btn-${skill.name}`}
+                        disabled={adoptingSkill !== null}
+                        onClick={() => void handleAdoptLocalSkill(skill.name)}
+                        title={t("devices.adopt.adoptHint")}
+                        className="app-button-primary inline-flex items-center gap-1.5 text-[12px]"
                       >
-                        {t("devices.sharedGlobally")}
-                      </span>
-                    )}
-                    {(isAssigned || !isSharedGlobally) && (
-                      <span
-                        className={cn(
-                          "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                          isAssigned
-                            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                            : "bg-surface-hover text-muted"
+                        {isAdopting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FolderInput className="h-3.5 w-3.5" />
                         )}
-                      >
-                        {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
-                      </span>
+                        {t("devices.adopt.adoptButton")}
+                      </button>
+                    ) : (
+                      <>
+                        <span
+                          className={cn(
+                            "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                            isAssigned
+                              ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                              : "bg-surface-hover text-muted"
+                          )}
+                        >
+                          {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
+                        </span>
+                        <ToggleSwitch
+                          checked={isAssigned}
+                          loading={isBusy}
+                          disabled={isLocalOnly || (busySkill !== null && !isBusy)}
+                          title={
+                            isLocalOnly
+                              ? t("devices.localOnlyCannotToggleHint")
+                              : skill.name
+                          }
+                          onChange={() => {
+                            if (!isLocalOnly) {
+                              void handleToggleSkill(skill.name, !isAssigned);
+                            }
+                          }}
+                        />
+                      </>
                     )}
-                    <ToggleSwitch
-                      checked={isAssigned}
-                      loading={isBusy}
-                      disabled={isLocalOnly || (busySkill !== null && !isBusy)}
-                      title={
-                        isLocalOnly
-                          ? t("devices.localOnlyCannotToggleHint")
-                          : skill.name
-                      }
-                      onChange={() => {
-                        if (!isLocalOnly) {
-                          void handleToggleSkill(skill.name, !isAssigned);
-                        }
-                      }}
-                    />
                   </div>
                 </div>
               );
@@ -1374,9 +1453,7 @@ export function RemoteAgentWorkspace({
                       "h-2 w-2 shrink-0 rounded-full",
                       isAssigned
                         ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
-                        : isSharedGlobally
-                          ? "bg-sky-500/80"
-                          : "bg-surface-active"
+                        : "bg-surface-active"
                     )}
                   />
                   <h3
@@ -1405,43 +1482,56 @@ export function RemoteAgentWorkspace({
 
                 <div className="mt-auto flex items-center justify-between gap-2 border-t border-border-faint px-3.5 py-2.5">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {isSharedGlobally && (
-                      <span
-                        data-testid={`remote-agent-shared-badge-${skill.name}`}
-                        title={t("devices.sharedGloballyHint")}
-                        className="rounded-full bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
-                      >
-                        {t("devices.sharedGlobally")}
-                      </span>
-                    )}
-                    {(isAssigned || !isSharedGlobally) && (
-                      <span
-                        className={cn(
-                          "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                          isAssigned
+                    <span
+                      className={cn(
+                        "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                        isLocalOnly
+                          ? "bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                          : isAssigned
                             ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
                             : "bg-surface-hover text-muted"
-                        )}
-                      >
-                        {isAssigned ? t("devices.assigned") : t("devices.unassigned")}
-                      </span>
-                    )}
+                      )}
+                    >
+                      {isLocalOnly
+                        ? t("devices.adopt.unmanagedTag")
+                        : isAssigned
+                          ? t("devices.assigned")
+                          : t("devices.unassigned")}
+                    </span>
                   </div>
-                  <ToggleSwitch
-                    checked={isAssigned}
-                    loading={isBusy}
-                    disabled={isLocalOnly || (busySkill !== null && !isBusy)}
-                    title={
-                      isLocalOnly
-                        ? t("devices.localOnlyCannotToggleHint")
-                        : skill.name
-                    }
-                    onChange={() => {
-                      if (!isLocalOnly) {
-                        void handleToggleSkill(skill.name, !isAssigned);
+                  {isLocalOnly && isDirect ? (
+                    <button
+                      type="button"
+                      data-testid={`remote-agent-adopt-btn-${skill.name}`}
+                      disabled={adoptingSkill !== null}
+                      onClick={() => void handleAdoptLocalSkill(skill.name)}
+                      title={t("devices.adopt.adoptHint")}
+                      className="app-button-primary inline-flex items-center gap-1.5 text-[12px]"
+                    >
+                      {isAdopting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FolderInput className="h-3.5 w-3.5" />
+                      )}
+                      {t("devices.adopt.adoptButton")}
+                    </button>
+                  ) : (
+                    <ToggleSwitch
+                      checked={isAssigned}
+                      loading={isBusy}
+                      disabled={isLocalOnly || (busySkill !== null && !isBusy)}
+                      title={
+                        isLocalOnly
+                          ? t("devices.localOnlyCannotToggleHint")
+                          : skill.name
                       }
-                    }}
-                  />
+                      onChange={() => {
+                        if (!isLocalOnly) {
+                          void handleToggleSkill(skill.name, !isAssigned);
+                        }
+                      }}
+                    />
+                  )}
                 </div>
               </div>
             );

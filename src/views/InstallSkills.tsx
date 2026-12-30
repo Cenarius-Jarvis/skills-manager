@@ -22,9 +22,16 @@ import {
   MoreHorizontal,
   Pencil,
   Calendar,
+  Monitor,
+  ShieldCheck,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useDeviceView } from "../context/DeviceViewContext";
+import {
+  collectRemoteUnmanagedSkills,
+  isDirectConnectionEnabled,
+  type RemoteUnmanagedSkillItem,
+} from "../lib/remoteAgents";
 import { toast } from "sonner";
 import { cn } from "../utils";
 import { useApp } from "../context/AppContext";
@@ -49,7 +56,28 @@ const SKILLS_SH_SITE_REF = /\/site\/([^/]+)\/([^/?#]+)\/?$/;
 
 export function InstallSkills() {
   const { t } = useTranslation();
-  const { view: deviceView } = useDeviceView();
+  const {
+    view: deviceView,
+    devicesPage,
+    setDevicesPage,
+    refreshDevice,
+    devicesLoading,
+  } = useDeviceView();
+  const remoteDevice = useMemo(
+    () =>
+      deviceView !== "local"
+        ? devicesPage?.devices.find((d) => d.id === deviceView) ?? null
+        : null,
+    [deviceView, devicesPage]
+  );
+  const isRemoteDirect = Boolean(
+    remoteDevice && isDirectConnectionEnabled(remoteDevice)
+  );
+  const remoteUnmanagedSkills = useMemo(
+    () => (remoteDevice ? collectRemoteUnmanagedSkills(remoteDevice) : []),
+    [remoteDevice]
+  );
+  const [remoteAdoptingKey, setRemoteAdoptingKey] = useState<string | null>(null);
   const { refreshPresets, refreshManagedSkills, managedSkills, openSkillDetailById } = useApp();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -151,6 +179,20 @@ export function InstallSkills() {
     }
     return set;
   }, [managedSkills]);
+
+  const remoteInstalledNames = useMemo(() => {
+    const set = new Set<string>();
+    for (const skill of remoteDevice?.library?.skills ?? []) {
+      set.add(skill.name.toLowerCase());
+    }
+    return set;
+  }, [remoteDevice]);
+
+  useEffect(() => {
+    setGitPreview(null);
+    setGitPreviewRepoUrl(null);
+    setGitSelections([]);
+  }, [deviceView]);
 
   const findInstalledByGitUrl = useCallback((url: string) => {
     const trimmed = url.trim().replace(/\.git$/, "").toLowerCase();
@@ -297,10 +339,11 @@ export function InstallSkills() {
   }, [activeTab, debouncedMarketQuery, marketReloadKey, marketSearchLimit, marketTab, pruneMarketSearchCache, t]);
 
   useEffect(() => {
+    if (isRemoteDirect) return;
     if (activeTab === "local" && !scanResult && !scanLoading) {
       runScan();
     }
-  }, [activeTab, scanLoading, scanResult, runScan]);
+  }, [activeTab, isRemoteDirect, scanLoading, scanResult, runScan]);
 
   const installLocalSource = async (sourcePath: string) => {
     const name = sourcePath.replace(/\\/g, "/").split("/").pop() || sourcePath;
@@ -429,10 +472,41 @@ export function InstallSkills() {
     const cancelKey = `${skill.source}/${skill.skill_id}`;
     setInstalling(skill.id);
 
-    const toastId = toast.loading(t("install.toast.cloning"));
+    const toastId = toast.loading(
+      isRemoteDirect && remoteDevice
+        ? t("install.remoteDirect.installingToast", {
+            name: displayName,
+            device: remoteDevice.name,
+          })
+        : t("install.toast.cloning")
+    );
     let unlisten: (() => void) | null = null;
 
     try {
+      if (isRemoteDirect && remoteDevice) {
+        const res = await api.devicesRemoteInstallAction(remoteDevice.id, {
+          op: "install_skills_sh",
+          source: skill.source,
+          skill_id: skill.skill_id,
+        });
+        setDevicesPage(res.page);
+        const installedName = res.installed_names.join(", ") || displayName;
+        toast.success(
+          t("install.remoteDirect.installedToast", {
+            name: installedName,
+            device: remoteDevice.name,
+          }),
+          {
+            id: toastId,
+            action: {
+              label: t("install.toast.view"),
+              onClick: () => navigate("/my-skills"),
+            },
+          }
+        );
+        return;
+      }
+
       unlisten = await listen<{ skill_id: string; phase: string; detail?: string }>(
         "install-progress",
         (event) => {
@@ -491,6 +565,32 @@ export function InstallSkills() {
     let unlisten: (() => void) | null = null;
 
     try {
+      if (isRemoteDirect && remoteDevice) {
+        const res = await api.devicesRemoteInstallAction(remoteDevice.id, {
+          op: "preview_git",
+          repo_url: url,
+        });
+        toast.dismiss(toastId);
+        const preview = res.preview ?? null;
+        if (!preview) {
+          toast.error(t("common.error"));
+          return;
+        }
+        if (left.current) {
+          api
+            .devicesRemoteInstallAction(remoteDevice.id, {
+              op: "cancel_git_preview",
+              temp_dir: preview.temp_dir,
+            })
+            .catch(() => {});
+          return;
+        }
+        setGitPreview(preview);
+        setGitPreviewRepoUrl(url);
+        setGitSelections(previewSelections(preview.skills, only));
+        return;
+      }
+
       unlisten = await listen<{ skill_id: string; phase: string; detail?: string }>(
         "install-progress",
         (event) => {
@@ -546,7 +646,16 @@ export function InstallSkills() {
   const handleGitPreviewClose = () => {
     if (gitConfirmLoading) return;
     if (gitPreview) {
-      api.cancelGitPreview(gitPreview.temp_dir).catch(() => {});
+      if (isRemoteDirect && remoteDevice) {
+        api
+          .devicesRemoteInstallAction(remoteDevice.id, {
+            op: "cancel_git_preview",
+            temp_dir: gitPreview.temp_dir,
+          })
+          .catch(() => {});
+      } else {
+        api.cancelGitPreview(gitPreview.temp_dir).catch(() => {});
+      }
     }
     setGitPreview(null);
     setGitPreviewRepoUrl(null);
@@ -561,13 +670,35 @@ export function InstallSkills() {
     if (selected.length === 0) return;
     setGitConfirmLoading(true);
     try {
-      await api.confirmGitInstall(
-        repoUrl,
-        gitPreview.temp_dir,
-        selected.map((s) => ({ rel_path: s.rel_path, name: s.name }))
-      );
-      await Promise.all([refreshPresets(), refreshManagedSkills()]);
-      toast.success(t("install.toast.success", { name: selected.map((s) => s.name).join(", ") }));
+      if (isRemoteDirect && remoteDevice) {
+        const res = await api.devicesRemoteInstallAction(remoteDevice.id, {
+          op: "confirm_git",
+          repo_url: repoUrl,
+          temp_dir: gitPreview.temp_dir,
+          items: selected.map((s) => ({ rel_path: s.rel_path, name: s.name })),
+        });
+        setDevicesPage(res.page);
+        toast.success(
+          t("install.remoteDirect.installedToast", {
+            name: res.installed_names.join(", ") || selected.map((s) => s.name).join(", "),
+            device: remoteDevice.name,
+          }),
+          {
+            action: {
+              label: t("install.toast.view"),
+              onClick: () => navigate("/my-skills"),
+            },
+          }
+        );
+      } else {
+        await api.confirmGitInstall(
+          repoUrl,
+          gitPreview.temp_dir,
+          selected.map((s) => ({ rel_path: s.rel_path, name: s.name }))
+        );
+        await Promise.all([refreshPresets(), refreshManagedSkills()]);
+        toast.success(t("install.toast.success", { name: selected.map((s) => s.name).join(", ") }));
+      }
       setGitUrl("");
       setGitPreview(null);
       setGitPreviewRepoUrl(null);
@@ -576,6 +707,54 @@ export function InstallSkills() {
       toast.error(getErrorMessage(error, t("common.error")));
     } finally {
       setGitConfirmLoading(false);
+    }
+  };
+
+  const handleRemoteAdoptItem = async (item: RemoteUnmanagedSkillItem) => {
+    if (!remoteDevice || !isRemoteDirect) return;
+    setRemoteAdoptingKey(item.key);
+    try {
+      const res = await api.devicesRemoteAdoptAction(
+        remoteDevice.id,
+        item.kind === "central"
+          ? { op: "adopt_central_skill", skill_name: item.skillName }
+          : {
+              op: "adopt_agent_skill",
+              agent_key: item.agentKey!,
+              skill_name: item.skillName,
+            }
+      );
+      setDevicesPage(res.page);
+      toast.success(t("devices.adopt.adoptedSingle", { skill: item.skillName }));
+    } catch (error: unknown) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setRemoteAdoptingKey(null);
+    }
+  };
+
+  const handleRemoteAdoptAll = async () => {
+    if (!remoteDevice || !isRemoteDirect || remoteUnmanagedSkills.length === 0) return;
+    setRemoteAdoptingKey("__all__");
+    try {
+      const res = await api.devicesRemoteAdoptAction(remoteDevice.id, {
+        op: "adopt_all_unmanaged",
+      });
+      setDevicesPage(res.page);
+      if (res.errors.length > 0) {
+        toast.warning(
+          t("devices.adopt.adoptedPartial", {
+            adopted: res.adopted.length,
+            failed: res.errors.length,
+          })
+        );
+      } else {
+        toast.success(t("devices.adopt.adoptedBatch", { count: res.adopted.length }));
+      }
+    } catch (error: unknown) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setRemoteAdoptingKey(null);
     }
   };
 
@@ -753,9 +932,31 @@ export function InstallSkills() {
   return (
     <div className="app-page gap-4">
       {deviceView !== "local" && (
-        <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-600 dark:text-amber-400" data-testid="install-remote-notice">
-          {t("install.remoteNotice")}
-        </div>
+        isRemoteDirect && remoteDevice ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-[13px] text-emerald-700 dark:text-emerald-300"
+            data-testid="install-remote-direct-banner"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <ShieldCheck className="h-4 w-4 shrink-0" />
+              <span className="truncate">
+                {t("install.remoteDirect.targetBanner", { name: remoteDevice.name })}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate("/my-skills")}
+              className="app-button-secondary inline-flex shrink-0 items-center gap-1.5 text-[12px]"
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              {t("install.remoteDirect.openLibrary")}
+            </button>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-600 dark:text-amber-400" data-testid="install-remote-notice">
+            {t("install.remoteNotice")}
+          </div>
+        )
       )}
 
       <div className="app-page-header border-b-0 pb-0">
@@ -763,7 +964,13 @@ export function InstallSkills() {
         <div className="flex gap-1 border-b border-border-subtle">
           {[
             { id: "market" as const, label: t("install.browseMarket"), icon: Box },
-            { id: "local" as const, label: t("install.localInstall"), icon: UploadCloud },
+            {
+              id: "local" as const,
+              label: isRemoteDirect
+                ? t("install.remoteDirect.tabAgentCreated")
+                : t("install.localInstall"),
+              icon: isRemoteDirect ? FolderInput : UploadCloud,
+            },
             { id: "git" as const, label: t("install.gitInstall"), icon: Github },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -1060,7 +1267,10 @@ export function InstallSkills() {
                       const owner = skill.source.split("/")[0];
                       const avatarUrl = `https://github.com/${owner}.png?size=32`;
                       const sourceRef = `${skill.source}/${skill.skill_id}`;
-                      const isInstalled = installedSourceRefs.has(sourceRef);
+                      const isInstalled = isRemoteDirect
+                        ? remoteInstalledNames.has(skill.skill_id.toLowerCase()) ||
+                          remoteInstalledNames.has(displayName.toLowerCase())
+                        : installedSourceRefs.has(sourceRef);
 
                       return (
                       <div
@@ -1237,6 +1447,109 @@ export function InstallSkills() {
       )}
 
       {activeTab === "local" && (
+        isRemoteDirect && remoteDevice ? (
+          <div className="space-y-4 pb-8 animate-in fade-in duration-300" data-testid="install-remote-adopt-panel">
+            <section className="app-panel overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border-subtle px-4 py-3.5">
+                <div className="max-w-2xl">
+                  <h2 className="text-[14px] font-semibold text-primary">
+                    {t("install.remoteDirect.agentCreatedTitle", { name: remoteDevice.name })}
+                  </h2>
+                  <p className="mt-1 text-[13px] leading-5 text-muted">
+                    {t("install.remoteDirect.agentCreatedDesc")}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="install-remote-adopt-refresh"
+                    onClick={() => void refreshDevice(remoteDevice.id)}
+                    disabled={devicesLoading}
+                    className="app-button-secondary inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={cn("h-3.5 w-3.5", devicesLoading && "animate-spin")} />
+                    {t("install.scan.rescan")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="install-remote-adopt-all"
+                    onClick={() => void handleRemoteAdoptAll()}
+                    disabled={remoteAdoptingKey !== null || remoteUnmanagedSkills.length === 0}
+                    className="app-button-primary inline-flex items-center gap-1.5"
+                  >
+                    {remoteAdoptingKey === "__all__" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FolderInput className="h-3.5 w-3.5" />
+                    )}
+                    {t("devices.adopt.adoptAllButton")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-4">
+                {remoteUnmanagedSkills.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-12 text-center">
+                    <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10">
+                      <Check className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+                    </div>
+                    <h3 className="mb-1 text-[13px] font-semibold text-secondary">
+                      {t("install.remoteDirect.agentCreatedEmptyTitle")}
+                    </h3>
+                    <p className="max-w-md text-[13px] text-muted">
+                      {t("install.remoteDirect.agentCreatedEmptyDesc")}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="app-panel-muted overflow-hidden">
+                    {remoteUnmanagedSkills.map((item) => {
+                      const isBusy = remoteAdoptingKey === item.key;
+                      return (
+                        <div
+                          key={item.key}
+                          data-testid={`install-remote-adopt-row-${item.skillName}`}
+                          className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-3.5 py-2.5 last:border-b-0"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <h3 className="truncate text-[13px] font-semibold text-primary">
+                                {item.skillName}
+                              </h3>
+                              <span className="shrink-0 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                {item.kind === "central"
+                                  ? t("devices.adopt.sourceCentral")
+                                  : item.agentLabel ?? item.agentKey}
+                              </span>
+                            </div>
+                            {item.rootPath && (
+                              <code className="mt-0.5 block truncate text-[12px] text-muted">
+                                {item.rootPath}/{item.skillName}
+                              </code>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`install-remote-adopt-btn-${item.skillName}`}
+                            disabled={remoteAdoptingKey !== null}
+                            onClick={() => void handleRemoteAdoptItem(item)}
+                            className="app-button-primary inline-flex shrink-0 items-center gap-1.5 text-[12px]"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <FolderInput className="h-3.5 w-3.5" />
+                            )}
+                            {t("devices.adopt.adoptButton")}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+        ) : (
         <div className="space-y-4 pb-8 animate-in fade-in duration-300">
           <section className="app-panel overflow-hidden">
             <div className="border-b border-border-subtle px-4 py-3.5">
@@ -1488,6 +1801,7 @@ export function InstallSkills() {
             </div>
           </section>
         </div>
+        )
       )}
 
       {activeTab === "git" && (

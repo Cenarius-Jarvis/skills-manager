@@ -145,3 +145,61 @@ export function getRemoteTransportKind(device: DeviceWithStatus): RemoteTranspor
 export function isDirectConnectionEnabled(device: DeviceWithStatus): boolean {
   return Boolean(device.direct_connection && device.direct_connection.mode !== "disabled");
 }
+
+export interface RemoteUnmanagedSkillItem {
+  key: string;
+  kind: "agent" | "central";
+  skillName: string;
+  agentKey?: string;
+  agentLabel?: string;
+  rootPath?: string | null;
+}
+
+/**
+ * Collects skills that exist on a remote device (created by an Agent inside
+ * an authorized agent directory, or dropped directly inside the central library
+ * folder) but are not yet registered in the device's central skill database.
+ */
+export function collectRemoteUnmanagedSkills(
+  device: DeviceWithStatus
+): RemoteUnmanagedSkillItem[] {
+  const libraryNames = new Set((device.library?.skills ?? []).map((s) => s.name));
+  const items: RemoteUnmanagedSkillItem[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const centralName of device.unregistered_central_skills ?? []) {
+    if (!centralName || libraryNames.has(centralName)) continue;
+    const key = `central:${centralName}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    items.push({
+      key,
+      kind: "central",
+      skillName: centralName,
+    });
+  }
+
+  for (const agent of mergeRemoteAgents(device)) {
+    for (const skillName of agent.deployedSkills) {
+      if (libraryNames.has(skillName)) continue;
+      const key = `agent:${agent.key}:${skillName}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      items.push({
+        key,
+        kind: "agent",
+        skillName,
+        agentKey: agent.key,
+        agentLabel: getRemoteAgentLabel(agent),
+        rootPath: agent.rootPath,
+      });
+    }
+  }
+
+  items.sort(
+    (a, b) =>
+      a.skillName.localeCompare(b.skillName) ||
+      (a.agentLabel ?? "").localeCompare(b.agentLabel ?? "")
+  );
+  return items;
+}

@@ -286,8 +286,21 @@
     "hermesDefaultTag": "默认主 Agent",
     "sharedGlobally": "全体已共享",
     "sharedGloballyHint": "已在 Hermes（全体共享）中开启，对所有 Hermes Agent 自动生效，无需重复分配。",
-    "localOnlySkill": "仅该目录",
-    "localOnlyCannotToggleHint": "该技能仅存在于当前目录中，尚未收录到该设备的中央技能库，暂不支持在此切换。",
+    "localOnlySkill": "未入库",
+    "localOnlyCannotToggleHint": "该技能仅存在于当前目录中，尚未收录到该设备的中央技能库，请先收入中央库后再管理。",
+    "adopt": {
+      "unmanagedTag": "Agent 新建 · 未入库",
+      "adoptButton": "收入中央库",
+      "adoptAllButton": "全部收入中央库",
+      "adoptHint": "将该技能实体移入远程中央库并在原位保留软链接，之后即可自由开关与跨 Agent 分配。",
+      "bannerTitle": "发现 {{count}} 个由 Agent 新建的本地 Skill",
+      "bannerDesc": "将它们收入远程中央库并自动转为软链接后，即可在所有 Agent 间自由开关和分配。",
+      "sourceAgent": "来自 {{agent}}",
+      "sourceCentral": "中央库目录未登记",
+      "adoptedSingle": "已将「{{skill}}」收入中央库并转为软链接管理",
+      "adoptedBatch": "已将 {{count}} 个本地 Skill 全部收入中央库",
+      "adoptedPartial": "已收入 {{adopted}} 个 Skill，另有 {{failed}} 个存在冲突或错误，请单独核对"
+    },
     "bundledSkills": {
       "tabMySkills": "我的技能（软链接）",
       "tabBundled": "官方自带（配置开关）",
@@ -892,7 +905,18 @@
         "imported": "已导入"
       }
     },
-    "remoteNotice": "当前查看的是远程设备上下文——安装到本机需要切换回「本机」。"
+    "remoteNotice": "当前查看的是远程设备上下文——该设备未开启直连，安装到本机需切换回「本机」。",
+    "remoteDirect": {
+      "targetBanner": "当前安装目标：{{name}}（直连）— 开源 Skill 将直接安装到该设备的中央库",
+      "openLibrary": "前往远程技能库",
+      "tabAgentCreated": "Agent 自建归口",
+      "installingToast": "正在安装「{{name}}」到 {{device}}...",
+      "installedToast": "已安装「{{name}}」到 {{device}} 中央库",
+      "agentCreatedTitle": "{{name}} · Agent 自建 Skill 归口",
+      "agentCreatedDesc": "由 Agent 在各自目录中直接编写的新 Skill 会自动在此发现。点击「收入中央库」会自动把实体归入中央库并在原位保留软链接，之后即可自由开关和分配给其他 Agent。",
+      "agentCreatedEmptyTitle": "所有本地 Skill 均已纳入中央库管理",
+      "agentCreatedEmptyDesc": "当你在远程设备上让 Agent 编写新 Skill 后，点一下「重新扫描」即可在此一键收入中央库。"
+    }
   },
   "settings": {
     "title": "设置",

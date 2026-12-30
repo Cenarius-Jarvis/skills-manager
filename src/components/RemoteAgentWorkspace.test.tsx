@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   devicesRemotePresetAction: vi.fn(),
   devicesToggleHermesBundledSkill: vi.fn(),
   devicesSetRemoteAgentEnabled: vi.fn(),
+  devicesRemoteAdoptAction: vi.fn(),
 }));
 
 vi.mock("../lib/tauri", () => ({
@@ -20,6 +21,7 @@ vi.mock("../lib/tauri", () => ({
   devicesRemotePresetAction: mocks.devicesRemotePresetAction,
   devicesToggleHermesBundledSkill: mocks.devicesToggleHermesBundledSkill,
   devicesSetRemoteAgentEnabled: mocks.devicesSetRemoteAgentEnabled,
+  devicesRemoteAdoptAction: mocks.devicesRemoteAdoptAction,
   getSettings: vi.fn().mockResolvedValue(null),
 }));
 vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
@@ -415,13 +417,32 @@ describe("RemoteAgentWorkspace", () => {
       )
     );
 
-    // Local-only skill `agy-session-cleanup` is visible and badged, with disabled toggle.
+    // Local-only skill `agy-session-cleanup` is visible by default (in assigned view)
+    // with an inline "Adopt to Library" button for direct-connected devices.
     expect(host.querySelector('[data-testid="remote-agent-deployed-count"]')?.textContent).toBe("1");
     const localOnlyCard = host.querySelector('[data-testid="remote-agent-skill-card-agy-session-cleanup"]');
     expect(localOnlyCard).not.toBeNull();
     expect(localOnlyCard?.textContent).toContain("devices.localOnlySkill");
-    const localSwitch = localOnlyCard?.querySelector<HTMLButtonElement>('button[role="switch"]');
-    expect(localSwitch?.disabled).toBe(true);
+    const adoptBtn = localOnlyCard?.querySelector<HTMLButtonElement>(
+      '[data-testid="remote-agent-adopt-btn-agy-session-cleanup"]'
+    );
+    expect(adoptBtn).not.toBeNull();
+
+    mocks.devicesRemoteAdoptAction.mockResolvedValue({
+      page: updatedPage,
+      adopted: ["agy-session-cleanup"],
+      skipped: [],
+      errors: [],
+    });
+    await act(async () => {
+      adoptBtn?.click();
+    });
+    expect(mocks.devicesRemoteAdoptAction).toHaveBeenCalledWith("dev-e470c", {
+      op: "adopt_agent_skill",
+      agent_key: "hermes",
+      skill_name: "agy-session-cleanup",
+    });
+    expect(onPageUpdated).toHaveBeenCalledWith(updatedPage);
 
     // Track switcher is present with counts.
     const myTrackBtn = host.querySelector<HTMLButtonElement>('[data-testid="remote-track-my"]');
@@ -486,7 +507,7 @@ describe("RemoteAgentWorkspace", () => {
       false
     );
     expect(mocks.devicesGetPage).toHaveBeenCalledOnce();
-    expect(onPageUpdated).toHaveBeenCalledWith(updatedPage);
+    expect(onPageUpdated).toHaveBeenCalledTimes(2);
   });
 
   it("holds toggled bundled skill card in place for 900ms + 250ms fade under enabled filter", async () => {
@@ -567,7 +588,7 @@ describe("RemoteAgentWorkspace", () => {
     }
   });
 
-  it("marks skills already enabled in Hermes shared-skills as shared globally inside sub-agents", async () => {
+  it("hides globally shared Hermes skills inside Hermes sub-agents and defaults to assigned view", async () => {
     const deviceWithShared: DeviceWithStatus = {
       ...deviceFixture,
       skill_records: [
@@ -597,13 +618,21 @@ describe("RemoteAgentWorkspace", () => {
       )
     );
 
-    const alphaCard = host.querySelector('[data-testid="remote-agent-skill-card-alpha-skill"]');
+    // Default filter is assigned -> empty for ppt-maker, and shared skill alpha-skill is hidden.
+    expect(host.querySelector('[data-testid="remote-agent-skill-card-alpha-skill"]')).toBeNull();
+    expect(host.querySelector('[data-testid="remote-agent-skill-card-beta-skill"]')).toBeNull();
+
+    // Switch to all -> alpha-skill (shared in hermes-shared) MUST stay hidden; only beta-skill is shown.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="remote-agent-filter-all"]')?.click();
+    });
+    expect(host.querySelector('[data-testid="remote-agent-skill-card-alpha-skill"]')).toBeNull();
     const betaCard = host.querySelector('[data-testid="remote-agent-skill-card-beta-skill"]');
-    expect(alphaCard?.querySelector('[data-testid="remote-agent-shared-badge-alpha-skill"]')?.textContent).toBe(
-      "devices.sharedGlobally"
-    );
-    expect(alphaCard?.textContent).not.toContain("devices.unassigned");
-    expect(betaCard?.querySelector('[data-testid="remote-agent-shared-badge-beta-skill"]')).toBeNull();
+    expect(betaCard).not.toBeNull();
     expect(betaCard?.textContent).toContain("devices.unassigned");
+
+    // Counts reflect only non-shared skills (1 total: beta-skill).
+    expect(host.querySelector('[data-testid="remote-agent-filter-all"]')?.textContent).toContain("1");
+    expect(host.querySelector('[data-testid="remote-agent-filter-unassigned"]')?.textContent).toContain("1");
   });
 });

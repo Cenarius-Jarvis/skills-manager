@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  FolderInput,
   LayoutGrid,
   List,
   Loader2,
@@ -13,14 +14,18 @@ import {
   X,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { toast } from "sonner";
 import * as api from "../lib/tauri";
 import type { DeviceInstructionRow, DeviceWithStatus } from "../lib/tauri";
 import { hasAgentIcon } from "../lib/agentIcons";
+import { getErrorMessage } from "../lib/error";
 import { useOptionalDeviceView } from "../context/DeviceViewContext";
 import {
+  collectRemoteUnmanagedSkills,
   getRemoteTransportKind,
   isDirectConnectionEnabled,
   mergeRemoteAgents,
+  type RemoteUnmanagedSkillItem,
 } from "../lib/remoteAgents";
 import { cn } from "../utils";
 import { StateBadge } from "../views/Devices";
@@ -72,6 +77,7 @@ export function RemoteDeviceLibrary({
   const [assigningSkillName, setAssigningSkillName] = useState<string | null>(null);
   const [customAgent, setCustomAgent] = useState("");
   const [busyAgent, setBusyAgent] = useState<string | null>(null);
+  const [adoptingKey, setAdoptingKey] = useState<string | null>(null);
   const [queuedActions, setQueuedActions] = useState<Record<string, "link-local" | "remove">>({});
   const [assignFeedback, setAssignFeedback] = useState<{
     kind: "success" | "error";
@@ -140,6 +146,60 @@ export function RemoteDeviceLibrary({
   }, [device.skill_records]);
 
   const librarySkills = useMemo(() => device.library?.skills ?? [], [device.library]);
+  const unmanagedSkills = useMemo(
+    () => collectRemoteUnmanagedSkills(device),
+    [device]
+  );
+
+  const handleAdoptItem = async (item: RemoteUnmanagedSkillItem) => {
+    if (!isDirect) return;
+    setAdoptingKey(item.key);
+    try {
+      const result = await api.devicesRemoteAdoptAction(
+        device.id,
+        item.kind === "central"
+          ? { op: "adopt_central_skill", skill_name: item.skillName }
+          : {
+              op: "adopt_agent_skill",
+              agent_key: item.agentKey!,
+              skill_name: item.skillName,
+            }
+      );
+      setDevicesPage(result.page);
+      toast.success(t("devices.adopt.adoptedSingle", { skill: item.skillName }));
+    } catch (err) {
+      toast.error(getErrorMessage(err, t("common.error")));
+    } finally {
+      setAdoptingKey(null);
+    }
+  };
+
+  const handleAdoptAll = async () => {
+    if (!isDirect || unmanagedSkills.length === 0) return;
+    setAdoptingKey("__all__");
+    try {
+      const result = await api.devicesRemoteAdoptAction(device.id, {
+        op: "adopt_all_unmanaged",
+      });
+      setDevicesPage(result.page);
+      if (result.errors.length > 0) {
+        toast.warning(
+          t("devices.adopt.adoptedPartial", {
+            adopted: result.adopted.length,
+            failed: result.errors.length,
+          })
+        );
+      } else {
+        toast.success(
+          t("devices.adopt.adoptedBatch", { count: result.adopted.length })
+        );
+      }
+    } catch (err) {
+      toast.error(getErrorMessage(err, t("common.error")));
+    } finally {
+      setAdoptingKey(null);
+    }
+  };
   const normalizedQuery = search.trim().toLowerCase();
   const filteredSkills = useMemo(() => {
     if (!normalizedQuery) return librarySkills;
@@ -269,6 +329,85 @@ export function RemoteDeviceLibrary({
         suites={device.companion_suites ?? []}
         onRemotePageUpdated={setDevicesPage}
       />
+
+      {unmanagedSkills.length > 0 && (
+        <section
+          className="app-panel border-amber-500/30 bg-amber-500/5 p-4"
+          data-testid="remote-unmanaged-panel"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <FolderInput className="h-4 w-4 text-amber-700 dark:text-amber-300" />
+                <h2 className="text-[14px] font-semibold text-primary">
+                  {t("devices.adopt.bannerTitle", { count: unmanagedSkills.length })}
+                </h2>
+              </div>
+              <p className="mt-1 text-[12px] text-muted">
+                {t("devices.adopt.bannerDesc")}
+              </p>
+            </div>
+            {isDirect && (
+              <button
+                type="button"
+                data-testid="remote-adopt-all-btn"
+                disabled={adoptingKey !== null}
+                onClick={() => void handleAdoptAll()}
+                className="app-button-primary inline-flex shrink-0 items-center gap-1.5 text-[12px]"
+              >
+                {adoptingKey === "__all__" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FolderInput className="h-3.5 w-3.5" />
+                )}
+                {t("devices.adopt.adoptAllButton")}
+              </button>
+            )}
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {unmanagedSkills.map((item) => {
+              const isBusy = adoptingKey === item.key;
+              return (
+                <div
+                  key={item.key}
+                  data-testid={`remote-unmanaged-item-${item.skillName}`}
+                  className="flex items-center justify-between gap-2.5 rounded-lg border border-border-subtle bg-surface px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[13px] font-semibold text-primary">
+                      {item.skillName}
+                    </p>
+                    <p className="mt-0.5 truncate text-[11px] text-muted">
+                      {item.kind === "central"
+                        ? t("devices.adopt.sourceCentral")
+                        : t("devices.adopt.sourceAgent", {
+                            agent: item.agentLabel ?? item.agentKey ?? "",
+                          })}
+                    </p>
+                  </div>
+                  {isDirect && (
+                    <button
+                      type="button"
+                      data-testid={`remote-adopt-item-${item.skillName}`}
+                      disabled={adoptingKey !== null}
+                      onClick={() => void handleAdoptItem(item)}
+                      className="app-button-secondary inline-flex shrink-0 items-center gap-1 text-[12px]"
+                    >
+                      {isBusy ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <FolderInput className="h-3 w-3" />
+                      )}
+                      {t("devices.adopt.adoptButton")}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {error && (
         <div
