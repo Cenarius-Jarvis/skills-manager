@@ -1792,10 +1792,10 @@ pub(crate) fn install_from_skillssh_headless(
     }
 
     let proxy_url = store.proxy_url();
-    let cancel = AtomicBool::new(false);
     let noop_progress = |_phase: &str| {};
 
     if !source.contains('/') {
+        let cancel = AtomicBool::new(false);
         let site_url = format!("https://skills.sh/site/{source}/{skill_id}");
         let outcome = install_site_skill(
             store,
@@ -1815,7 +1815,7 @@ pub(crate) fn install_from_skillssh_headless(
         let temp_dir = git_fetcher::clone_repo_ref_with_progress(
             &repo_url,
             None,
-            Some(&cancel),
+            None,
             proxy_url.as_deref(),
             None,
         )
@@ -1868,7 +1868,6 @@ pub(crate) fn preview_git_install_headless(
         return Err(AppError::invalid_input("Repository URL is required"));
     }
     let proxy_url = store.proxy_url();
-    let cancel = AtomicBool::new(false);
 
     if well_known::is_site_ref(repo_url) {
         let downloaded = well_known::download_site_skill(repo_url, proxy_url.as_deref())
@@ -1915,7 +1914,7 @@ pub(crate) fn preview_git_install_headless(
         &parsed.clone_url,
         parsed.branch.as_deref(),
         parsed.subpath.as_deref(),
-        Some(&cancel),
+        None,
         proxy_url.as_deref(),
         None,
     )
